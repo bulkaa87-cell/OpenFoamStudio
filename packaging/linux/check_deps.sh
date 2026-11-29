@@ -1,8 +1,8 @@
 #!/bin/sh
-# Check the system libraries of OpenFOAM Studio (AppImage start) and offer
+# Check the system libraries of the program (AppImage start) and offer
 # to install the missing ones from the internet with the package manager.
 #
-#   sh check_deps.sh <program folder>      (AppRun calls it)
+#   sh check_deps.sh <program folder> [title]   (AppRun calls it)
 #   OFS_SKIP_DEPS=1                        no check
 #   OFS_DEPS_DRY_RUN=1                     print the plan, install nothing
 #
@@ -106,7 +106,7 @@ elif command -v pacman >/dev/null 2>&1; then
     [ -n "$PKGS" ] && CMD="pacman -S --noconfirm --needed$PKGS"
 fi
 
-TITLE="OpenFOAM Studio"
+TITLE="${2:-OpenFOAM Studio}"
 # The two interface languages of the program: Ukrainian for a Ukrainian
 # system, else English.
 case "${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}" in
