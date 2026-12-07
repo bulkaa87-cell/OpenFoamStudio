@@ -422,6 +422,7 @@ def mesh_problem(listing: Listing, case_dir: str, mode: str) -> str:
 def _run(argv, timeout: int) -> tuple[int, str]:
     try:
         p = subprocess.run(argv, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL,      # be.NO_STDIN
                            creationflags=be.CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError) as exc:
         return 1, str(exc)

@@ -57,6 +57,8 @@ ENUMS: dict[str, tuple[str, ...]] = {
     "wall_treatment": ("spalding", "wallfn", "lowre"),
     "decompose_method": ("scotch", "hierarchical", "simple"),
     "write_format": ("binary", "ascii"),
+    # T54: the edge about which a wall of the domain turns.
+    **{"hinge_" + w: fc.HINGES[w] for w in fc.WALLS},
 }
 
 STATE_RESULTS = "results"
@@ -178,7 +180,11 @@ def _boxes(value, dropped: list[str], path: str) -> list[fc.RefinementBox]:
                 min=tuple(float(x) for x in item["min"]),
                 max=tuple(float(x) for x in item["max"]),
                 level=int(item["level"]),
+                # T54: a box moved in 3D keeps its place after a rebuild.
+                moved_by_hand=bool(item.get("moved_by_hand", False)),
             ))
+            if out[-1].moved_by_hand:
+                out[-1].source = "manual"
         except (KeyError, TypeError, ValueError, AttributeError):
             dropped.append(path)
     return out
@@ -396,6 +402,14 @@ def _coerce(name: str, current, value):
     """(чи придатне, приведене значення) — за типом того, що вже в конфігу."""
     if name in ENUMS:
         return (isinstance(value, str) and value in ENUMS[name]), value
+    if name == "side_ymax":                   # T54: None = the same as side
+        if value is None:
+            return True, None
+        try:
+            got = float(value)
+        except (TypeError, ValueError):
+            return False, None
+        return math.isfinite(got) and got > 0, got
     if current is None:                       # inside_point
         if value is None:
             return True, None

@@ -223,6 +223,11 @@ class Results:
     комірчасті масиви кожного патча однакові.
     """
 
+    # The settings to show these results with (the window reads
+    # `results.cfg`); None: the settings of the window. A case without
+    # settings of the program gets fs_viewcase.case_cfg.
+    cfg = None
+
     def __init__(self, case_dir: str, name: str = "case"):
         self.case_dir = case_dir
         self.foam = ensure_foam_file(case_dir, name)

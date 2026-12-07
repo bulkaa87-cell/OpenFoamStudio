@@ -1988,6 +1988,20 @@ class GeometryPanel(Panel):
 # Домен
 # --------------------------------------------------------------------------
 
+def wall_names() -> dict:
+    """The walls of the domain (T54), in the language of now."""
+    return {"xmin": tr("Inlet (X−)"), "xmax": tr("Outlet (X+)"),
+            "ymin": tr("Side (Y−)"), "ymax": tr("Side (Y+)"),
+            "zmin": tr("Bottom (Z−)"), "zmax": tr("Top (Z+)")}
+
+
+def edge_names() -> dict:
+    """The edges about which a wall turns: named by the adjacent wall."""
+    return {"xmin": tr("inlet edge"), "xmax": tr("outlet edge"),
+            "ymin": tr("edge Y−"), "ymax": tr("edge Y+"),
+            "zmin": tr("bottom edge"), "zmax": tr("top edge")}
+
+
 class DomainPanel(Panel):
     def __init__(self, cfg, parent=None):
         super().__init__(cfg, parent)
@@ -1998,15 +2012,22 @@ class DomainPanel(Panel):
             "the norm is 5 in front and 10-15 behind, so that the wake "
             "has time to settle."), "upstream", title="How the domain size is set"))
 
-        self.up = self.bind(dspin(0.5, 50, d.upstream, 0.5, 1, " L"),
+        # Three decimals: a face dragged in 3D snaps to a grid in metres
+        # (T54), and one decimal of L would move it off the grid again.
+        self.up = self.bind(dspin(0.5, 50, d.upstream, 0.5, 3, " L"),
                             lambda: setattr(d, "upstream", self.up.value()))
-        self.down = self.bind(dspin(1, 80, d.downstream, 0.5, 1, " L"),
+        self.down = self.bind(dspin(1, 80, d.downstream, 0.5, 3, " L"),
                               lambda: setattr(d, "downstream", self.down.value()))
-        self.side = self.bind(dspin(0.5, 50, d.side, 0.5, 1, " L"),
-                              lambda: setattr(d, "side", self.side.value()))
-        self.above = self.bind(dspin(0.5, 50, d.above, 0.5, 1, " L"),
+        # Two sides apart (T54). The first edit of Y- fixes Y+ at its value:
+        # `side_ymax` None means «the same as Y-» (old projects).
+        self.side = self.bind(dspin(0.5, 50, d.side, 0.5, 3, " L"),
+                              lambda: self._set_side_minus(self.side.value()))
+        self.side_hi = self.bind(dspin(0.5, 50, d.side_plus, 0.5, 3, " L"),
+                                 lambda: setattr(d, "side_ymax",
+                                                 self.side_hi.value()))
+        self.above = self.bind(dspin(0.5, 50, d.above, 0.5, 3, " L"),
                                lambda: setattr(d, "above", self.above.value()))
-        self.below = self.bind(dspin(0.5, 50, d.below, 0.5, 1, " L"),
+        self.below = self.bind(dspin(0.5, 50, d.below, 0.5, 3, " L"),
                                lambda: setattr(d, "below", self.below.value()))
         self.form.addRow(tr("Upstream", ctx="domain"), self.up)
         _b = explain(self.up, "upstream")
@@ -2014,7 +2035,8 @@ class DomainPanel(Panel):
         self.form.addRow(tr("Downstream", ctx="domain"), self.down)
         _b = explain(self.down, "downstream")
         if _b: self.form.addRow(_b)
-        self.form.addRow("Sides", self.side)
+        self.form.addRow("Side Y−", self.side)
+        self.form.addRow("Side Y+", self.side_hi)
         _b = explain(self.side, "side")
         if _b: self.form.addRow(_b)
         self.form.addRow("Top", self.above)
@@ -2045,6 +2067,42 @@ class DomainPanel(Panel):
         self.form2.addRow("Ground height", self.ground_z)
         self.v.addLayout(self.form2)
 
+        # Tilt of the walls (T54): each wall turns about one of its edges.
+        self.v.addWidget(section(tr("Wall Tilt")))
+        self.v.addWidget(hint(
+            tr("A wall turns about the edge that you select. Positive "
+               "angle: the wall turns out and the domain grows; negative: "
+               "in. The limit is ±{limit:.0f}°: the background cells get "
+               "sheared by the same angle.", limit=fc.TILT_MAX_DEG),
+            title="What the tilt does"))
+        grid = QtWidgets.QGridLayout()
+        grid.setHorizontalSpacing(6)
+        grid.addWidget(QtWidgets.QLabel("Wall"), 0, 0)
+        grid.addWidget(QtWidgets.QLabel("Angle"), 0, 1)
+        grid.addWidget(QtWidgets.QLabel("About the edge"), 0, 2)
+        self.tilt_spin: dict = {}
+        self.tilt_hinge: dict = {}
+        for row, w in enumerate(fc.WALLS, start=1):
+            grid.addWidget(QtWidgets.QLabel(wall_names()[w]), row, 0)
+            sp = dspin(-fc.TILT_MAX_DEG, fc.TILT_MAX_DEG, d.tilt(w), 0.5, 1,
+                       " °")
+            sp.setMinimumWidth(80)
+            sp.setObjectName("tilt_" + w)
+            self.bind(sp, lambda w=w, sp=sp: setattr(d, "tilt_" + w,
+                                                     sp.value()))
+            cb = QtWidgets.QComboBox()
+            cb.setObjectName("hinge_" + w)
+            for h in fc.HINGES[w]:
+                cb.addItem(edge_names()[h], h)
+            cb.setCurrentIndex(max(cb.findData(d.hinge(w)), 0))
+            cb.currentIndexChanged.connect(
+                lambda _i, w=w, cb=cb: self._hinge_changed(w, cb))
+            grid.addWidget(sp, row, 1)
+            grid.addWidget(cb, row, 2)
+            self.tilt_spin[w] = sp
+            self.tilt_hinge[w] = cb
+        self.v.addLayout(grid)
+
         self.v.addWidget(section(tr("Result")))
         self.info = WrapLabel()
         self.info.setWordWrap(True)
@@ -2057,6 +2115,20 @@ class DomainPanel(Panel):
         self.ground_z.setEnabled(on)
         self.emit_changed()
 
+    def _set_side_minus(self, value: float) -> None:
+        d = self.cfg.domain
+        if d.side_ymax is None:
+            d.side_ymax = d.side        # Y+ stays where it is
+        d.side = value
+
+    def _hinge_changed(self, wall: str, combo) -> None:
+        if self._loading:
+            return
+        key = combo.currentData()
+        if isinstance(key, str):
+            setattr(self.cfg.domain, "hinge_" + wall, key)
+            self.emit_changed()
+
     def load_cfg(self):
         d = self.cfg.domain
 
@@ -2064,6 +2136,7 @@ class DomainPanel(Panel):
             self.up.setValue(d.upstream)
             self.down.setValue(d.downstream)
             self.side.setValue(d.side)
+            self.side_hi.setValue(d.side_plus)
             self.above.setValue(d.above)
             self.below.setValue(d.below)
             self.ncells.setValue(d.base_cells_along_x)
@@ -2072,6 +2145,10 @@ class DomainPanel(Panel):
             self.ground.setChecked(d.ground)
             self.ground_z.setValue(d.ground_offset)
             self.ground_z.setEnabled(d.ground)
+            for w in fc.WALLS:
+                self.tilt_spin[w].setValue(d.tilt(w))
+                cb = self.tilt_hinge[w]
+                cb.setCurrentIndex(max(cb.findData(d.hinge(w)), 0))
 
         self._loaded(apply)
 
@@ -2079,13 +2156,18 @@ class DomainPanel(Panel):
         c = self.cfg
         sx, sy, sz = c.domain_size
         nx, ny, nz = c.block_divisions
-        x0, x1, y0, y1, z0, z1 = c.bounds
-        self.info.setText(
-            tr("Domain     {sx:.4g} × {sy:.4g} × {sz:.4g} m\nX          "
-               "{x0:.4g} … {x1:.4g}\nY          {y0:.4g} … {y1:.4g}\nZ     "
-               "     {z0:.4g} … {z1:.4g}\nblockMesh  {nx} × {ny} × {nz} = "
-               "{fmt_cells}\nCell       {base_cell}", sx=sx, sy=sy, sz=sz, x0=x0, x1=x1, y0=y0, y1=y1, z0=z0, z1=z1, nx=nx, ny=ny, nz=nz, fmt_cells=phys.fmt_cells(nx * ny * nz), base_cell=phys.fmt_len(c.base_cell))
-        )
+        # With tilted walls: the box around the tilted domain.
+        x0, x1, y0, y1, z0, z1 = c.domain_envelope
+        text = tr("Domain     {sx:.4g} × {sy:.4g} × {sz:.4g} m\nX          "
+                  "{x0:.4g} … {x1:.4g}\nY          {y0:.4g} … {y1:.4g}\nZ     "
+                  "     {z0:.4g} … {z1:.4g}\nblockMesh  {nx} × {ny} × {nz} = "
+                  "{fmt_cells}\nCell       {base_cell}", sx=sx, sy=sy, sz=sz, x0=x0, x1=x1, y0=y0, y1=y1, z0=z0, z1=z1, nx=nx, ny=ny, nz=nz, fmt_cells=phys.fmt_cells(nx * ny * nz), base_cell=phys.fmt_len(c.base_cell))
+        if c.domain.tilted:
+            text = text + "\n" + tr("Volume     {volume:.4g} m³ (tilted walls)",
+                                    volume=c.domain_volume)
+        for _lvl, note in c.guard_domain():
+            text = text + "\n⚠ " + note
+        self.info.setText(text)
 
 
 # --------------------------------------------------------------------------
@@ -2697,6 +2779,14 @@ class MeshPanel(Panel):
 
     def show_box_note(self, text: str):
         self.lbl_box.setText(text)
+
+    def show_near_box(self, b) -> None:
+        """A drag in 3D moves the box `nearBody` (T54): its min/max fields
+        follow at once, without a change signal."""
+        for sp, v in zip(self.box_lo + self.box_hi, tuple(b.min) + tuple(b.max)):
+            sp.blockSignals(True)
+            sp.setValue(float(v))
+            sp.blockSignals(False)
 
     def fill_boxes(self):
         """Перемалювати таблицю коробок під поточний конфіг.
@@ -5583,8 +5673,10 @@ def _compare_rows(cases: list) -> list[tuple[str, list[str]]]:
         row(tr("far field"), lambda c: c.flow.farfield_mode),
         row(tr("Aref, m²"), lambda c: "%.5g" % c.flow.a_ref),
         row(tr("Lref, m"), lambda c: "%.5g" % c.flow.l_ref),
-        row(tr("domain: front/rear/side"), lambda c: "%g / %g / %g" % (
-            c.domain.upstream, c.domain.downstream, c.domain.side)),
+        row(tr("domain: front/rear/side"), lambda c: "%g / %g / %s" % (
+            c.domain.upstream, c.domain.downstream,
+            "%g" % c.domain.side if c.domain.side_plus == c.domain.side
+            else "%g|%g" % (c.domain.side, c.domain.side_plus))),
         row(tr("cells along X"), lambda c: c.domain.base_cells_along_x),
         row(tr("background cell"), lambda c: phys.fmt_len(c.base_cell)),
         row(tr("surface levels"), lambda c: "%d–%d" % (

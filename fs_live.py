@@ -455,6 +455,7 @@ class Source:
         try:
             p = subprocess.run(self.argv(probe_script(self.target)),
                                capture_output=True, timeout=timeout,
+                               stdin=subprocess.DEVNULL,  # be.NO_STDIN
                                creationflags=be.CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError) as exc:
             return Probe(ok=False, why=str(exc)[:200])
@@ -472,6 +473,7 @@ class Source:
             return _enable_local(self.case_dir, block)
         p = subprocess.run(self.argv(enable_script(self.target, block)),
                            capture_output=True, timeout=60,
+                           stdin=subprocess.DEVNULL,      # be.NO_STDIN
                            creationflags=be.CREATE_NO_WINDOW)
         out = (p.stdout or b"").decode("utf-8", "replace").strip()
         return out.splitlines()[-1] if out else "nodict"

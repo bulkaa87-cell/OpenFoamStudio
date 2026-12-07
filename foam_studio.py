@@ -72,8 +72,10 @@ import fs_recover
 import fs_slicebar as slicebar
 import fs_statusbar as sbar
 import fs_views as fv
+import fs_viewcase as vc
 import fs_yplus as fy
 import fs_fmt as fmt
+import fs_zoneedit as zedit
 from fs_i18n import tr
 
 import fs_paths
@@ -111,6 +113,9 @@ MAX_PARTS = 12          # скільки моделей памʼятає спи�
 # «не відповідає» вже після п'яти. Дрібне рахується на місці: потік і
 # вікно поступу коштують більше, ніж сама робота.
 BIG_MESH = 200_000
+# When the program quits during an _off_thread job: how long to wait for the
+# job before the program leaves it (end_process then ends the process).
+LEAVE_JOB_MS = 2000
 NEWLINE = chr(10)
 
 COL_BODY = "#b9c4cf"
@@ -690,7 +695,62 @@ class Viewport(QtWidgets.QWidget):
         self.btn_fit_all.setToolTip("Fit the whole domain in the view")
         self.btn_fit_all.clicked.connect(self.fit_all)
         bar.addWidget(self.btn_fit_all)
+        # EDIT ZONES (T54): drag a face of the domain or of a refinement
+        # box. The window owns the editor (fs_zoneedit.ZoneEditor); here
+        # are only its controls and its highlight.
+        self.chk_edit = QtWidgets.QCheckBox("Edit zones")
+        self.chk_edit.setToolTip(
+            "Drag a face of the domain or of a refinement box along its "
+            "normal. Hold Shift while you drag: no snap. Esc: cancel the "
+            "drag. Ctrl+Z: undo the last drag.")
+        bar.addWidget(self.chk_edit)
+        self.chk_snap = QtWidgets.QCheckBox("Snap")
+        self.chk_snap.setChecked(True)
+        self.chk_snap.setToolTip(
+            "The dragged face snaps to a grid with this step. Hold Shift "
+            "while you drag to move it freely.")
+        bar.addWidget(self.chk_snap)
+        self.snap_step = QtWidgets.QDoubleSpinBox()
+        self.snap_step.setRange(0.0, 100000.0)
+        self.snap_step.setDecimals(1)
+        self.snap_step.setSingleStep(5.0)
+        self.snap_step.setSuffix(" mm")
+        self.snap_step.setSpecialValueText("auto: background cell")
+        self.snap_step.setValue(0.0)
+        self.snap_step.setKeyboardTracking(False)
+        self.snap_step.setMinimumWidth(150)
+        self.snap_step.setToolTip(
+            "Step of the snap grid. 0: the background cell of blockMesh.")
+        panels.guard_wheel(self.snap_step)
+        bar.addWidget(self.snap_step)
+        for w in (self.chk_snap, self.snap_step):
+            w.setVisible(False)
+        self.chk_edit.toggled.connect(
+            lambda on: [w.setVisible(on) for w in (self.chk_snap,
+                                                    self.snap_step)])
+        self.lbl_zone = QtWidgets.QLabel("")
+        self.lbl_zone.setStyleSheet("color:%s;" % COL_SELECTED)
+        bar.addWidget(self.lbl_zone)
         lay.addWidget(bar_box)
+
+    def show_zone_face(self, quad, dragging: bool = False) -> None:
+        """Highlight the face under the cursor or in a drag (T54). None:
+        no highlight."""
+        self._drop("zone_face")
+        if quad is None:
+            self.plotter.render()
+            return
+        pts = np.asarray(quad, float)
+        face = pv.PolyData(pts, np.array([4, 0, 1, 2, 3]))
+        edge = pv.PolyData(pts, lines=np.array([5, 0, 1, 2, 3, 0]))
+        a = self.plotter.add_mesh(
+            face, color=COL_SELECTED, opacity=0.35 if dragging else 0.2,
+            lighting=False, name="zone_face", reset_camera=False)
+        b = self.plotter.add_mesh(
+            edge, color=COL_SELECTED, line_width=4 if dragging else 3,
+            name="zone_face_edge", reset_camera=False)
+        self.actors["zone_face"] = [a, b]
+        self.plotter.render()
 
     def _make_plotter(self):
         """Хто малює вкладку «3D» — ланцюжок fs_view3d.select_level():
@@ -1024,7 +1084,13 @@ class Viewport(QtWidgets.QWidget):
 
     def show_domain(self, cfg: fc.CaseCfg):
         self._drop("domain")
-        box = pv.Box(bounds=cfg.bounds)
+        if cfg.domain.tilted:
+            # Tilted walls (T54): the hex of blockMesh, not a box.
+            verts = np.asarray(cfg.domain_vertices, float)
+            faces = np.hstack([[4, *f] for f in fc.HEX_FACES.values()])
+            box = pv.PolyData(verts, faces)
+        else:
+            box = pv.Box(bounds=cfg.bounds)
         self.actors["domain"] = self.plotter.add_mesh(
             box, style="wireframe", color=COL_DOMAIN, line_width=2,
             name="domain", reset_camera=False)
@@ -1255,43 +1321,152 @@ class BusyWorker(QtCore.QObject):
     # (done bytes, total bytes) of a transfer in the job (fs_backend
     # report_progress): the progress window shows the percent.
     progress = QtCore.Signal(object, object)
+    # A step of the job (fs_backend report_step), e.g. «Downloading
+    # k300_zsw6_0 from farlands (2 of 7)…»: the line above the bar.
+    step = QtCore.Signal(object)
+    # A phase inside the step (fs_backend report_phase), e.g. «Unpacking
+    # the results…»: a busy bar until the next bytes.
+    phase = QtCore.Signal(object)
 
-    def __init__(self, job):
+    def __init__(self, job, cancel=None):
         super().__init__()
         self.job = job
+        # A threading.Event: the «Stop» button of the progress window sets
+        # it, the transfers of the job end (fs_backend.cancelled).
+        self.cancel = cancel
+        # The answer also stays here. When the program quits, the loop of
+        # _off_thread can end before the queued `done` comes (2026-12-07).
+        self.answered = False
+        self.result = None
+        self.exc = None
 
     @QtCore.Slot()
     def run(self):
         be.set_progress(lambda d, t: self.progress.emit(d, t))
+        be.set_step(lambda s: self.step.emit(s))
+        be.set_phase(lambda s: self.phase.emit(s))
+        be.set_cancel(self.cancel)
         try:
             result = self.job()
         except Exception as exc:            # noqa: BLE001
+            self.result, self.exc, self.answered = None, exc, True
             self.done.emit(None, exc)
             return
         finally:
             be.set_progress(None)
+            be.set_step(None)
+            be.set_phase(None)
+            be.set_cancel(None)
+        self.result, self.exc, self.answered = result, None, True
         self.done.emit(result, None)
 
 
 class _ProgressBox(QtCore.QObject):
     """Shows the bytes of a transfer in a QProgressDialog (window thread):
-    a percent when the size is known, else the bytes and the speed."""
+    a percent when the size is known, else the bytes and the speed.
+
+    A job can have many transfers (one per case of «Download Results»). The
+    speed is the speed of the current transfer: the clock starts again at
+    each step and when the bytes start again from a lower number. Before
+    (2026-12-07) it counted from the start of the job, and the second case
+    showed a speed of a few percent of the true speed.
+    """
 
     def __init__(self, box, text):
         super().__init__()
         self.box = box
         self.text = text
+        self.step_text = ""             # the case of a list (report_step)
+        self.phase_text = ""            # unpack, a question (report_phase)
+        self.bytes_text = ""            # «50 of 116 MB · 1.3 MB/s»
+        self.stop_text = ""             # «Stopping…» after «Stop»
         self.t0 = time.monotonic()
+        self.last = 0
+
+    def _label(self) -> None:
+        parts = [str(t) for t in (self.text, self.step_text,
+                                  self.phase_text, self.bytes_text,
+                                  self.stop_text) if t]
+        self.box.setLabelText("\n".join(parts))
+
+    def stopping(self) -> None:
+        """The person clicked «Stop»: say it, and no second click."""
+        self.stop_text = tr("Stopping…")
+        for b in self.box.findChildren(QtWidgets.QPushButton):
+            b.setEnabled(False)
+        self._label()
+
+    def _restart(self) -> None:
+        self.bytes_text = ""
+        self.t0 = time.monotonic()
+        self.last = 0
+
+    @QtCore.Slot(object)
+    def set_step(self, text):
+        self.step_text = text
+        self.phase_text = ""
+        self._restart()
+        box = self.box
+        if box.maximum() == 1000:
+            box.setValue(0)
+        self._label()
+
+    @QtCore.Slot(object)
+    def set_phase(self, text):
+        self.phase_text = text
+        self._restart()
+        if text:
+            self.box.setRange(0, 0)    # busy until bytes with a total come
+        self._label()
 
     @QtCore.Slot(object, object)
     def update(self, done, total):
         box = self.box
+        if done < self.last:
+            self.t0 = time.monotonic()        # a new transfer of the job
+        self.last = done
         if total > 0:
             if box.maximum() != 1000:
                 box.setRange(0, 1000)
             box.setValue(min(1000, int(done * 1000 / total)))
-        box.setLabelText(str(self.text) + "\n" + str(be.progress_text(
-            done, total, time.monotonic() - self.t0)))
+        self.bytes_text = str(be.progress_text(
+            done, total, time.monotonic() - self.t0))
+        self._label()
+
+
+class _StopBox(QtWidgets.QProgressDialog):
+    """The progress window of a job that the person can stop («Stop
+    Download», 2026-12-07). The button, Esc and the close button of the
+    window only ASK the job to stop (`stop_asked`): the window stays, with
+    «Stopping…», until the job really ends. A hidden window would let the
+    main window take clicks while the job still runs, and a second job then
+    ran inline, in the window thread (_off_thread)."""
+
+    stop_asked = QtCore.Signal()
+
+    def __init__(self, text, button, parent):
+        super().__init__(text, button, 0, 0, parent)
+        # The button (and Esc) give `canceled`, and Qt joins `canceled` to
+        # cancel(), which hides the window. Here it only asks.
+        QtCore.QObject.disconnect(self, QtCore.SIGNAL("canceled()"),
+                                  self, QtCore.SLOT("cancel()"))
+        self.canceled.connect(self.stop_asked)
+        # The job ended: the owner closes the box (_drop_progress), and
+        # that close is no request to stop.
+        self.job_over = False
+
+    def reject(self) -> None:                       # Esc (QDialog)
+        if self.job_over:
+            super().reject()
+        else:
+            self.stop_asked.emit()
+
+    def closeEvent(self, event) -> None:            # the close button
+        if self.job_over:
+            event.accept()
+            return
+        event.ignore()
+        self.stop_asked.emit()
 
 
 class _BusyReceiver(QtCore.QObject):
@@ -1308,10 +1483,12 @@ class _BusyReceiver(QtCore.QObject):
         self.loop = loop
         self.result = None
         self.exc = None
+        self.answered = False
 
     @QtCore.Slot(object, object)
     def take(self, result, exc):
         self.result, self.exc = result, exc
+        self.answered = True
         self.loop.quit()
 
 
@@ -1590,6 +1767,14 @@ class MainWindow(QtWidgets.QMainWindow):
         # Глибина `_off_thread`: усередині вже запущеної роботи нову не
         # пускаємо в потік, а рахуємо на місці (див. там).
         self._busy_depth = 0
+        # A close during an _off_thread job waits for the end of the job
+        # (closeEvent); jobs that the program left when it quit.
+        self._close_after_job = False
+        self._left_jobs: list = []
+        # The last _off_thread job ended after «Stop» (queue_fetch).
+        self._last_stopped = False
+        # The next close comes from the person (close_by_user).
+        self._user_close = False
         self._fix_thread: QtCore.QThread | None = None
         self._fixer: RepairWorker | None = None
         self._fix_progress: QtWidgets.QProgressDialog | None = None
@@ -1668,6 +1853,9 @@ class MainWindow(QtWidgets.QMainWindow):
         # Діалог при закритті. Тести відкривають і закривають вікно самі,
         # і модальне питання, на яке нема кому відповісти, просто вішає їх.
         self.ask_save_on_close = True
+        # main() sets this: the close of this window ends the process
+        # (closeEvent). Tests close windows and go on in the same process.
+        self.quit_on_close = False
 
         self._build_ui()
         self._wire()
@@ -1956,7 +2144,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         act = QtGui.QAction("Exit", self)
         act.setShortcut("Ctrl+Q")
-        act.triggered.connect(self.close)
+        act.triggered.connect(self.close_by_user)
         self.act_settings = QtGui.QAction("Settings…", self)
         self.act_settings.setShortcut("Ctrl+,")
         self.act_settings.setMenuRole(QtGui.QAction.PreferencesRole)
@@ -2054,6 +2242,18 @@ class MainWindow(QtWidgets.QMainWindow):
         # «Ноут можна вимикати»: з'являється, щойно прогін відчепився на
         # сервері. Раніше це був лише рядок посеред журналу, і питання «коли
         # можна вимикати?» доводилося ставити вголос.
+        # Що зараз перевіряє пошук машин (T13c). Він блокує вікно на
+        # секунди, і без цього рядка вікно виглядало завислим.
+        self.lbl_busy = sbar.StatusText("")
+        self.lbl_busy.setStyleSheet("color:#f0b429; font-weight:600;")
+        self.lbl_busy.setVisible(False)
+        # Не стискати: «(4 з 5)» у кінці — головне. Хай скорочуються інші.
+        self.lbl_busy.setSizePolicy(QtWidgets.QSizePolicy.Minimum,
+                                    QtWidgets.QSizePolicy.Preferred)
+        # The first permanent widget. insertPermanentWidget(0, …) after the
+        # others gave the Qt warning "Index out of range (0)" at each start
+        # (index 0 is before the normal widgets) and put it last.
+        self.statusBar().addPermanentWidget(self.lbl_busy)
         self.lbl_detached = sbar.StatusText(
             "✔ The run lives on the server — you can turn off the laptop")
         self.lbl_detached.setStyleSheet("color:#7ee787; font-weight:600;")
@@ -2065,15 +2265,6 @@ class MainWindow(QtWidgets.QMainWindow):
         # шлях (програмний GPU, CPU), а не «програма гальмує».
         self.lbl_3d = sbar.StatusText("")
         self.statusBar().addPermanentWidget(self.lbl_3d)
-        # Що зараз перевіряє пошук машин (T13c). Він блокує вікно на
-        # секунди, і без цього рядка вікно виглядало завислим.
-        self.lbl_busy = sbar.StatusText("")
-        self.lbl_busy.setStyleSheet("color:#f0b429; font-weight:600;")
-        self.lbl_busy.setVisible(False)
-        # Не стискати: «(4 з 5)» у кінці — головне. Хай скорочуються інші.
-        self.lbl_busy.setSizePolicy(QtWidgets.QSizePolicy.Minimum,
-                                    QtWidgets.QSizePolicy.Preferred)
-        self.statusBar().insertPermanentWidget(0, self.lbl_busy)
         self.viewport.level_changed.connect(self._show_3d_level)
         lv = getattr(self.viewport, "level", None)
         if lv is not None:
@@ -2220,6 +2411,10 @@ class MainWindow(QtWidgets.QMainWindow):
         return QtInteractor(parent)
 
     def _wire(self):
+        # Edit zones (T54): one event filter for foamview and for VTK.
+        self.zone_editor = zedit.ZoneEditor(
+            self.viewport.plotter.interactor, self.viewport.plotter, self, self)
+        self.viewport.chk_edit.toggled.connect(self._zone_edit_toggled)
         self.viewport.btn_spot.clicked.connect(self.next_problem)
         self.viewport.to_model_requested.connect(self.to_model)
         self.panel_geo.load_requested.connect(self.open_stl)
@@ -2891,6 +3086,86 @@ class MainWindow(QtWidgets.QMainWindow):
         self._release_project_mesh()
         return True
 
+    # --- edit zones in 3D (T54, fs_zoneedit) -------------------------------
+
+    def _zone_edit_toggled(self, on: bool) -> None:
+        if on and self.mesh is None:
+            self.statusBar().showMessage(
+                tr("Load a model first: the domain is built around it."), 6000)
+            self.viewport.chk_edit.setChecked(False)
+            return
+        self.zone_editor.set_enabled(on)
+        if not on:
+            self.viewport.lbl_zone.setText("")
+            self.viewport.show_zone_face(None)
+        else:
+            self.viewport.lbl_zone.setText(
+                tr("Point at a face of the domain or of a box and drag it."))
+
+    def zone_cfg(self) -> fc.CaseCfg:
+        return self.cfg
+
+    def zone_layer(self, key: str) -> bool:
+        return self.viewport.chk[key].isChecked()
+
+    def zone_locked(self) -> bool:
+        return bool(self._pmesh.active)
+
+    def zone_allowed(self) -> bool:
+        return self.mesh_guard(tr("drag a face of a zone in 3D"))
+
+    def zone_snap(self) -> tuple[bool, float]:
+        vp = self.viewport
+        return vp.chk_snap.isChecked(), vp.snap_step.value() / 1000.0
+
+    def zone_hover(self, key) -> None:
+        if key is not None and key[0] >= len(self.cfg.mesh.boxes):
+            key = None                  # the box is gone (a rebuild)
+        face = zedit.find_face(self.cfg, key) if key is not None else None
+        drag = self.zone_editor.drag is not None
+        self.viewport.show_zone_face(face.quad if face is not None else None,
+                                     dragging=drag)
+        if face is not None:
+            self.viewport.lbl_zone.setText(zedit.face_text(self.cfg, key))
+        elif self.zone_editor.enabled:
+            self.viewport.lbl_zone.setText(
+                tr("Point at a face of the domain or of a box and drag it."))
+
+    def zone_live(self, key) -> None:
+        """A drag changed the configuration: the 3D view and the fields
+        follow at once (a full refresh_all comes at the release)."""
+        vp, c = self.viewport, self.cfg
+        vp.show_domain(c)
+        vp.show_boxes(c)
+        vp.show_point(c)
+        self.panel_dom.load_cfg()
+        self.panel_dom.refresh()
+        if key is not None and key[0] >= 0:
+            b = c.mesh.boxes[key[0]]
+            if b.name == "nearBody":
+                self.panel_mesh.show_near_box(b)
+            self.panel_mesh.fill_boxes()
+        self.zone_hover(key)
+
+    def zone_commit(self, key, changed: bool) -> None:
+        """The drag ended (or Esc, or Ctrl+Z)."""
+        if changed:
+            c, m = self.cfg, self.cfg.mesh
+            if key is not None and key[0] >= 0:
+                b = m.boxes[key[0]]
+                if b.name == "nearBody":
+                    # The box of the «Mesh» tab is built from its fields:
+                    # the moved box goes there as a box set by hand.
+                    m.box_manual = True
+                    m.box_min, m.box_max = tuple(b.min), tuple(b.max)
+            self.panel_dom.load_cfg()
+            self.panel_mesh.load_cfg()
+            self.refresh_all()
+            self.statusBar().showMessage(
+                zedit.face_text(c, key) if key is not None
+                else tr("The last drag is undone."), 6000)
+        self.zone_hover(key if key is not None else None)
+
     def _autosave_project(self) -> str:
         """Тихе збереження проєкту перед прогоном.
 
@@ -3019,7 +3294,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 # сесія вже влила свій конфіг.
                 self._pmesh_pending = None
                 self._pmesh_hold = bool(pending)
-                self._apply_project()
+                # The session says itself whether results are there.
+                self._apply_project(show_results=False)
                 self._dedupe_history()
                 self._apply_session(s)
                 # Сесія вливає свій конфіг ПОВЕРХ — разом зі списками
@@ -3048,8 +3324,13 @@ class MainWindow(QtWidgets.QMainWindow):
                       if p.loaded or self._key(p.path) not in live]
         self.panel_geo.show_parts(self._part_rows(), self._scene_line())
 
-    def _apply_project(self):
-        """Роздати ролі, завіси й пульт — коли всі деталі вже в сцені."""
+    def _apply_project(self, show_results: bool = True):
+        """Роздати ролі, завіси й пульт — коли всі деталі вже в сцені.
+
+        `show_results`: the «Results» tab shows the case of the project (its
+        results, or an empty view). Before 2026-12-07 it kept the results of
+        the case that was open before, under the name of the new one.
+        """
         rows = getattr(self, "_project_rows", [])
         extra = getattr(self, "_project_extra", {})
         # Порядок той самий, у якому клали: саме він і звʼязує деталь із
@@ -3156,6 +3437,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if pending:
             self._pmesh_activate(*pending)
         self.statusBar().showMessage(tr("Project opened."), 8000)
+        if show_results:
+            # Opened from «Saved»: the results come to the front, as for a
+            # case without a project (_apply_restore).
+            self._show_case_results(front=bool(forced))
+
+    def _show_case_results(self, front: bool = False) -> None:
+        """The «Results» tab follows the case of the window: its results,
+        or an empty view with the reason. `front`: show the tab."""
+        case = self.case_dir
+        if case and os.path.isdir(case) and (
+                post.has_results(case) or ftl.surface_folders(case)):
+            self.load_results()
+            if front:
+                self.tabs_right.setCurrentWidget(self.results_view)
+            return
+        self._clear_results_view(
+            self._no_results_text() if case and os.path.isdir(case) else "")
 
     def save_geometry(self):
         """Віддає назовні те, що зараз у сцені.
@@ -4050,7 +4348,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 changed = True
         return changed
 
-    def _off_thread(self, text: str, job, size: int = 0):
+    def _off_thread(self, text: str, job, size: int = 0, stop: str = ""):
         """Довга робота поза потоком вікна — але з результатом тут і зараз.
 
         Для того, хто кличе, це звичайний виклик `job()`: повертає те саме
@@ -4073,33 +4371,77 @@ class MainWindow(QtWidgets.QMainWindow):
         Потік вікна впізнаємо через `threading`, а не через `self.thread()`:
         у вікні `self.thread` — це потік прогону, і він затуляє метод QObject.
         """
+        self._last_stopped = False
         if (size < BIG_MESH or self._busy_depth
                 or threading.current_thread() is not threading.main_thread()):
             return job()
         self._busy_depth += 1
         loop = QtCore.QEventLoop(self)
         got = _BusyReceiver(loop)
-        worker = BusyWorker(job)
+        # `stop`: the text of a «Stop» button. The job then ends at its next
+        # check of fs_backend.cancelled() (a transfer: within 0.3 s).
+        stop_ev = threading.Event() if stop else None
+        worker = BusyWorker(job, cancel=stop_ev)
         thread = QtCore.QThread(self)
         thread.setObjectName("busy")
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
         worker.done.connect(got.take)
-        box = QtWidgets.QProgressDialog(text, "", 0, 0, self)
+        if stop_ev is None:
+            box = QtWidgets.QProgressDialog(text, "", 0, 0, self)
+            box.setCancelButton(None)
+        else:
+            box = _StopBox(text, stop, self)
         box.setWindowTitle("OpenFOAM Studio")
-        box.setCancelButton(None)
         box.setWindowModality(QtCore.Qt.WindowModal)
         box.setMinimumDuration(400)
+        # Each transfer of the job ends at 100 %. With the Qt defaults
+        # (autoReset, autoClose) the box then hid itself, and it came back
+        # 0.4 s after the start of the next transfer: a white window that
+        # blinked for minutes, and between two blinks the main window was
+        # not blocked (2026-12-07, «Download Results»). The box stays until
+        # the job ends.
+        box.setAutoReset(False)
+        box.setAutoClose(False)
         shown = _ProgressBox(box, text)
         worker.progress.connect(shown.update)
+        worker.step.connect(shown.set_step)
+        worker.phase.connect(shown.set_phase)
+        if stop_ev is not None:
+            box.stop_asked.connect(stop_ev.set)
+            box.stop_asked.connect(shown.stopping)
         thread.start()
         try:
             loop.exec()
         finally:
+            # Read «Stop» before the box goes: _drop_progress closes the
+            # box, and that close is not a click of the person.
+            stopped = stop_ev is not None and stop_ev.is_set()
+            if stop_ev is not None:
+                box.job_over = True
             _drop_progress(box)
             thread.quit()
-            thread.wait()
+            if got.answered:
+                thread.wait()
+            else:
+                # No answer: the loop ended because the program quits
+                # (QCoreApplication.exit). Do not keep a process without a
+                # window alive for the rest of a download: wait a short
+                # time, then leave the job. end_process() ends the process.
+                thread.wait(LEAVE_JOB_MS)
             self._busy_depth -= 1
+            self._last_stopped = bool(stopped and got.answered)
+            if self._close_after_job and not self._busy_depth:
+                # A close came during the job (closeEvent): do it now.
+                self._close_after_job = False
+                QtCore.QTimer.singleShot(0, self.close_by_user)
+        if not got.answered:
+            if not worker.answered:
+                # Keep the objects: the job still runs in its thread.
+                self._left_jobs.append((thread, worker))
+                raise RuntimeError(tr("The program closes: “{text}” did not "
+                                      "end.", text=text))
+            got.result, got.exc = worker.result, worker.exc
         if got.exc is not None:
             raise got.exc
         return got.result
@@ -4814,6 +5156,10 @@ class MainWindow(QtWidgets.QMainWindow):
                 geo.diagnosis_rows(self.diag), self.diag.notes, extra)
             self.viewport.refresh_scene(self.cfg)
             self._update_rotor_axis_preview()
+            # The highlighted face follows a change from the panels (T54).
+            ze = getattr(self, "zone_editor", None)
+            if ze is not None and ze.enabled and ze.drag is None:
+                self.zone_hover(ze.hover)
 
         self.update_status()
 
@@ -5179,6 +5525,7 @@ class MainWindow(QtWidgets.QMainWindow):
         checks = (self.cfg.guard_unsteady() + self.cfg.guard_bodies()
                   + self.cfg.guard_porous() + self.cfg.guard_resolution()
                   + self.cfg.guard_boxes() + self.cfg.guard_scale()
+                  + self.cfg.guard_domain()
                   + self.cfg.guard_refine_zones()
                   + self.cfg.guard_zone_vs_shell()
                   + self.cfg.guard_adapt()
@@ -5635,13 +5982,31 @@ class MainWindow(QtWidgets.QMainWindow):
                    "read the logs in the case directory, but to continue "
                    "the run, create the case again.", name=info.name, MANIFEST=lib.MANIFEST))
             return
+        # The file can be there without settings: a script made the case,
+        # and the program wrote only the record of the download into it.
+        if (Path(info.path) / lib.MANIFEST).is_file():
+            head = tr("The {MANIFEST} file of the case “{name}” has no "
+                      "settings of OpenFOAM Studio (the case was made "
+                      "outside the program), so the settings cannot be "
+                      "restored — system/ holds only the finished "
+                      "dictionaries.", name=info.name, MANIFEST=lib.MANIFEST)
+        else:
+            head = tr("The case “{name}” has no {MANIFEST} file, so the "
+                      "settings cannot be restored — system/ holds only the "
+                      "finished dictionaries.", name=info.name,
+                      MANIFEST=lib.MANIFEST)
+        facts = vc.control_facts(info.path)
+        if "u_inf" in facts:
+            speed = tr("The program computes Cp with the speed of the case, "
+                       "{u_inf:.4g} m/s (magUInf in system/controlDict).",
+                       u_inf=facts["u_inf"])
+        else:
+            speed = tr("Cp will be computed from the current speed "
+                       "{u_inf:.4g} m/s, not from the speed the case was run "
+                       "with.", u_inf=self.cfg.flow.u_inf)
         ans = QtWidgets.QMessageBox.question(
             self, tr("Results Only"),
-            tr("The case “{name}” has no {MANIFEST} file, so the "
-               "settings cannot be restored — system/ holds only the "
-               "finished dictionaries.\n\nShow just the results? Cp will "
-               "be computed from the current speed {u_inf:.4g} m/s, not "
-               "from the speed the case was run with.", name=info.name, MANIFEST=lib.MANIFEST, u_inf=self.cfg.flow.u_inf),
+            head + "\n\n" + tr("Show just the results?") + " " + speed,
             QtWidgets.QMessageBox.Yes | QtWidgets.QMessageBox.No,
             QtWidgets.QMessageBox.Yes)
         if ans != QtWidgets.QMessageBox.Yes:
@@ -5697,10 +6062,7 @@ class MainWindow(QtWidgets.QMainWindow):
             self.tabs_right.setCurrentWidget(self.results_view)
             says.append(tr("Time directories: {n_times}.", n_times=len(info.times)))
         else:
-            self.results = None
-            self.slice_bar.setEnabled(False)
-            self._drop_scene()
-            self.lbl_coeffs.setText("There are no results in this case.")
+            self._clear_results_view(tr("There are no results in this case."))
             if self.mesh is not None:
                 self.tabs_right.setCurrentWidget(self.viewport)
             says.append(tr("No results — you can run."))
@@ -6019,28 +6381,15 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if os.path.normcase(self.case_dir) != os.path.normcase(str(path)):
             return
-        self.results = None
-        self.slice_bar.setEnabled(False)
-        self._drop_scene()
-        # Вʼюпорт зараз спорожніє — тож і «До моделі» там нема до чого йти.
-        self._model_box = None
-        self.cmb_time.blockSignals(True)
-        self.cmb_time.clear()
-        self.cmb_time.blockSignals(False)
-        try:
-            self.res_plotter.clear()
-            self.res_plotter.add_axes(line_width=2)
-        except Exception:
-            pass
         if not os.path.isdir(self.case_dir):
             self.case_dir = ""
-            self.lbl_coeffs.setText(
+            self._clear_results_view(tr(
                 "The case was deleted from the disk. The settings stayed "
-                "in the tabs — you can create it again.")
+                "in the tabs — you can create it again."))
         else:
-            self.lbl_coeffs.setText(
+            self._clear_results_view(tr(
                 "The case changed on the disk. Click “Load Results” to "
-                "read it again.")
+                "read it again."))
 
     # --- прогін ---------------------------------------------------------
 
@@ -7248,9 +7597,14 @@ class MainWindow(QtWidgets.QMainWindow):
         series whose jobs are all here."""
         queue = fq.queue_host()
         try:
+            # say: the progress window names the case and «N of M».
+            # «Stop Download»: a download of 7 cases takes half an hour, and
+            # the progress window blocks the main window for that time.
             got, bad = self._off_thread(
                 tr("Downloading the results…"),
-                lambda: fs_queuewin.fetch_jobs(jobs, queue), BIG_MESH)
+                lambda: fs_queuewin.fetch_jobs(jobs, queue,
+                                               say=be.report_step),
+                BIG_MESH, stop=tr("Stop Download"))
         except Exception as exc:                          # noqa: BLE001
             QtWidgets.QMessageBox.critical(self, tr("Run Queue"), str(exc))
             return
@@ -7258,6 +7612,11 @@ class MainWindow(QtWidgets.QMainWindow):
             self.log.push(tr("Queue: {name} not downloaded — {why}",
                              name=j.get("name", ""), why=why))
         self.log.push(tr("Queue: results of {n} jobs downloaded.", n=len(got)))
+        if self._last_stopped and len(got) < len(jobs):
+            self.statusBar().showMessage(tr(
+                "Download stopped: {n} of {m} cases downloaded. The other "
+                "results stay on the server.", n=len(got), m=len(jobs)),
+                20000)
         self.refresh_library()
         # The download takes only the last time: for the case of the
         # window, offer the other times of the run (T40 FetchBar).
@@ -8231,6 +8590,55 @@ class MainWindow(QtWidgets.QMainWindow):
         return (tr("No results yet: the case was not run, or the run did "
                 "not reach the first write."))
 
+    def _clear_results_view(self, text="") -> None:
+        """Empty the «Results» tab: no picture, time, field or slice of the
+        case that was there before; `text` goes under the view.
+
+        Before 2026-12-07 a case without results, or a case opened through
+        its project, kept the picture, the timeline and the fields of the
+        previous case on the tab.
+        """
+        self._anim_stop(redraw=False)
+        self.results = None
+        self._wall = ()
+        self.slice_bar.setEnabled(False)
+        self._drop_scene()
+        # Вʼюпорт зараз спорожніє — тож і «До моделі» там нема до чого йти.
+        self._model_box = None
+        for combo in (self.cmb_time, self.cmb_field):
+            combo.blockSignals(True)
+            combo.clear()
+            combo.blockSignals(False)
+        self._timeline_fill([])
+        try:
+            self.res_plotter.clear()
+            self.res_plotter.add_axes(line_width=2)
+            self.res_plotter.render()
+        except Exception:                                  # noqa: BLE001
+            pass
+        self.lbl_coeffs.setText(text)
+
+    def _case_view_cfg(self, case_dir: str = ""):
+        """The settings to show the results of a case with, when they are not
+        the settings of the window: None for a case of this program (its
+        settings are in the window). A case without settings in studio.json
+        (a script made it: «Results Only») gets the speed, the direction,
+        the references and the bodies of its own system/controlDict and
+        polyMesh (fs_viewcase.case_cfg). With the settings of the window, Cp
+        used the speed of the window, and no body patch was found."""
+        case_dir = case_dir or self.case_dir
+        if not case_dir:
+            return None
+        manifest = lib.read_manifest(case_dir) or {}
+        if manifest.get("cfg"):
+            return None
+        try:
+            return vc.case_cfg(case_dir, self.cfg.flow)
+        except Exception as exc:                          # noqa: BLE001
+            self.log.push(tr("Settings of the case not read from its "
+                             "dictionaries: {exc}", exc=exc))
+            return None
+
     def load_results(self):
         if not self.case_dir or not os.path.isdir(self.case_dir):
             return
@@ -8240,11 +8648,16 @@ class MainWindow(QtWidgets.QMainWindow):
             if len(ftl.surface_folders(self.case_dir)) >= 1:
                 self._timeline_source("surf")
                 return
-            self.lbl_coeffs.setText(self._no_results_text())
+            if getattr(self.results, "live", False):
+                # The intermediate result of a run on a server stays.
+                self.lbl_coeffs.setText(self._no_results_text())
+            else:
+                self._clear_results_view(self._no_results_text())
             return
         self._source = "full"
         try:
             self.results = post.Results(self.case_dir, self.cfg.name)
+            self.results.cfg = self._case_view_cfg()
             self._wall = ()            # поля стінки — від старого читача
             self.live_bar.mark_final()
             times = self.results.times
@@ -8258,7 +8671,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 self._seeding.forget_place()
                 self._slice_case = here
         except Exception as exc:
-            self.lbl_coeffs.setText(tr("Could not read the case: {exc}", exc=exc))
+            self._clear_results_view(
+                tr("Could not read the case: {exc}", exc=exc))
             return
 
         # Зрізи від попередніх прогонів сітці вже не відповідають: читач
@@ -8284,11 +8698,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.slice_bar.setEnabled(True)
 
         coeffs = be.read_force_coeffs(self.case_dir)
-        steady = bool(self.cfg.solver.steady)
+        cfg = self._rcfg               # of the case, when it is not the window
+        steady = bool(cfg.solver.steady)
         stats = post.summarise_coeffs(coeffs, steady=steady)
         self._cop = be.center_of_pressure(
-            stats, self.cfg.flow.l_ref, self.cfg.flow.aoa_deg,
-            self.cfg.flow.cofr)
+            stats, cfg.flow.l_ref, cfg.flow.aoa_deg, cfg.flow.cofr)
         if stats:
             txt = []
             for name in ("Cd", "Cl", "CmPitch"):
@@ -8420,7 +8834,10 @@ class MainWindow(QtWidgets.QMainWindow):
             self.load_results()
             return
         try:
-            res = ftl.surface_results(self.case_dir, cfg=self._rcfg)
+            # The settings of THIS case: self.results can still be the
+            # results of the case that was open before.
+            res = ftl.surface_results(
+                self.case_dir, cfg=self._case_view_cfg() or self.cfg)
         except Exception as exc:                          # noqa: BLE001
             self.lbl_coeffs.setText(tr("Could not read the case: {exc}", exc=exc))
             return
@@ -8866,6 +9283,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 tr("Assembling {n_times} times (reconstructPar)…", n_times=len(times)),
                 lambda: subprocess.run(argv, capture_output=True,
                                        timeout=6 * 3600,
+                                       stdin=subprocess.DEVNULL,  # be.NO_STDIN
                                        creationflags=getattr(
                                            subprocess, "CREATE_NO_WINDOW", 0)))
         except Exception as exc:                          # noqa: BLE001
@@ -8981,19 +9399,22 @@ class MainWindow(QtWidgets.QMainWindow):
         на них — це імпульс струменя, а не опір. Тому тяга рахується
         окремо, з вимірів на кришках, і тільки тут зводиться з опором.
         """
-        if not (self.cfg.engines or self.cfg.disks_on) or not self.case_dir:
+        # The settings of the results: a case of a script has no engines of
+        # the window (fs_viewcase.case_cfg).
+        cfg = self._rcfg
+        if not (cfg.engines or cfg.disks_on) or not self.case_dir:
             return []
         probes = be.read_port_probes(
-            self.case_dir, [b.name for b in self.cfg.port_patches])
-        got = post.engine_forces(self.cfg, probes)
+            self.case_dir, [b.name for b in cfg.port_patches])
+        got = post.engine_forces(cfg, probes)
         lines = []
-        for d in self.cfg.disks_on:
+        for d in cfg.disks_on:
             # Сила диска задана самим диском — її не міряють, а ставлять.
             lines.append(tr("Actuator disk {name}: thrust "
                             "{thrust_now:.2f} N, torque {torque_now:.3g} "
                             "N·m (set).", name=d.name, thrust_now=d.thrust_now, torque_now=d.torque_now))
-        for e in self.cfg.engines:
-            want = fc.engine_point(e, self.cfg.flow)
+        for e in cfg.engines:
+            want = fc.engine_point(e, cfg.flow)
             m = got.get(e.name)
             if m is None:
                 lines.append(tr("Engine {name}: no measurements on the "
@@ -9018,7 +9439,7 @@ class MainWindow(QtWidgets.QMainWindow):
                     "pressure on the body takes it up, so compare the "
                     "net force, not this line."))
         cd = stats.get("Cd", (None, 0.0))[0] if stats else None
-        net = post.net_force_line(self.cfg, cd, got, post.disks_thrust(self.cfg))
+        net = post.net_force_line(cfg, cd, got, post.disks_thrust(cfg))
         if net:
             lines.append(net)
         return lines
@@ -9191,8 +9612,7 @@ class MainWindow(QtWidgets.QMainWindow):
                 body, scalars=key, preference="cell", smooth_shading=False,
                 scalar_bar_args=bar_args, **fv.body_field_style(key, body))
             # Назва кирилицею: без файла шрифта VTK малює її квадратиками.
-            bars = self.res_plotter.scalar_bars
-            fv.style_bar(bars[field] if field in bars.keys() else None)
+            fv.style_bar(self._field_bar(field))
         else:
             self._body_actor = self.res_plotter.add_mesh(
                 body, scalars=field, cmap=cmap, smooth_shading=True,
@@ -9425,11 +9845,30 @@ class MainWindow(QtWidgets.QMainWindow):
         # ними лише мерехтіло б крізь них.
         on = on and self._wash is None
         self._body_actor.SetVisibility(on)
-        field = self.cmb_field.currentText()
+        bar = self._field_bar(self.cmb_field.currentText())
+        if bar is not None:
+            try:
+                bar.SetVisibility(on)
+            except Exception:                              # noqa: BLE001
+                pass
+
+    def _field_bar(self, field: str):
+        """The scale bar of the body field `field`, or None.
+
+        The key of a bar is its title, the text that the person sees:
+        tr(field). With the value of the field («Face drag, Pa») the
+        Ukrainian interface found no bar (2026-12-07, test_flowview): the
+        bar got no font file (VTK then draws Cyrillic as squares), and it
+        stayed on the screen when a slice hid the body."""
         try:
-            self.res_plotter.scalar_bars[field].SetVisibility(on)
-        except Exception:
-            pass
+            bars = self.res_plotter.scalar_bars
+            keys = list(bars.keys())
+        except Exception:                                  # noqa: BLE001
+            return None
+        for key in (str(tr(field)), str(field)):
+            if key in keys:
+                return bars[key]
+        return None
 
     def _slice_dragged(self, pos: float) -> None:
         """Площину потягли мишею у вʼюпорті: повзунок і число йдуть слідом."""
@@ -9884,13 +10323,44 @@ class MainWindow(QtWidgets.QMainWindow):
             tr("Last time the program closed with a crash. Record: {path}",
                path=path), 30000)
 
+    def close_by_user(self) -> bool:
+        """A close that the person asked for (File → Exit, a close that
+        waited for a job). Like the X button, it ends the process."""
+        self._user_close = True
+        try:
+            return self.close()
+        finally:
+            self._user_close = False
+
     def closeEvent(self, event):
+        # The person closes: the X button, Alt+F4, the taskbar (Windows
+        # sends WM_CLOSE: a spontaneous event) or close_by_user. Then the
+        # process ends here (the end of this method). A plain close() of
+        # code (the update, the restart after a language change, the tests)
+        # leaves the end of the process to that code: it quits by itself,
+        # and it can still show its error after the close.
+        user = event.spontaneous() or self._user_close
         # Пошук машин ще йде (цикл подій крутиться між перевірками, і
         # закриття могло б прийти посеред нього). Закриємо після.
         if getattr(self, "_detecting", False):
             event.ignore()
             self.statusBar().showMessage(
                 tr("Wait: still checking the machines, then you can close."), 5000)
+            return
+        # An _off_thread job runs (a download, an upload, a check): this
+        # close came through its event loop. A close now leaves the job half
+        # done (a download first deletes the old results). A close of the
+        # person: the window closes by itself when the job ends
+        # (_off_thread). A close of code only fails: that code sees the
+        # open window and tells the person (fs_update: «the update waits»,
+        # fs_restart: «the restart is cancelled»); a close later, without
+        # the update or the restart, would be wrong.
+        if self._busy_depth:
+            event.ignore()
+            if user:
+                self._close_after_job = True
+                self.statusBar().showMessage(
+                    tr("The window closes when the current work ends."), 10000)
             return
         # ПИТАЄМО ПРО ПРОЄКТ ПЕРШИМ — доки нічого не зупинено й не записано.
         #
@@ -9978,6 +10448,19 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception:
             pass
         super().closeEvent(event)
+        if self.quit_on_close and user:
+            # This window is the program: its close ends the process.
+            #
+            # Qt quits by itself only through a posted QEvent::Quit, and
+            # each new event loop removes that event (QEventLoop::exec). On
+            # 2026-12-07 an _off_thread loop (a click on «Download Results»
+            # in the «Runs» window that waited while this method ran)
+            # removed it: the process lived on without a window. exit(), not
+            # quit(): quit() first asks the other windows to close, and a
+            # window can refuse (TimesDialog during its download). exit()
+            # also ends each nested loop, and no event of the queue (such
+            # a click) runs after this.
+            QtCore.QCoreApplication.exit(0)
 
 
 def end_process(win, rc: int, grace_ms: int = 5000) -> None:
@@ -10094,6 +10577,7 @@ def main():
     app.setStyle("Fusion")
     app.setWindowIcon(fs_icons.icon(fs_icons.OFS))
     win = MainWindow()
+    win.quit_on_close = True
     win.show()
     args = sys.argv[1:]
     if SMOKE_FLAG in args:

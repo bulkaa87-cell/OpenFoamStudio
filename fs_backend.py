@@ -55,8 +55,10 @@ def wsl_argv(distro: str, script: str) -> list[str]:
 
 
 def _run(args: list[str], timeout: int = 25) -> tuple[int, str]:
+    # stdin=DEVNULL: see NO_STDIN.
     try:
         p = subprocess.run(args, capture_output=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL,
                            creationflags=CREATE_NO_WINDOW)
     except (OSError, subprocess.SubprocessError):
         return (1, "")
@@ -95,6 +97,14 @@ FOAM_PROCS = ("simpleFoam|rhoSimpleFoam|pimpleFoam|rhoPimpleFoam"
               "|refineHexMesh|foamdist")
 
 
+# NO_STDIN: each ssh and wsl call gets stdin=DEVNULL (or its input). With
+# the stdin of the program, all ssh.exe processes of a program started from
+# a console share that console input, and two ssh calls at the same time
+# block each other until their timeouts (measured 2026-12-07: «Download
+# Results» waited 30 s for mark_fetched and 60 s for the size of each case,
+# and the size was then not known; with DEVNULL 0.4-6 s). pythonw and the
+# installed program have no console, but a start from a terminal has one.
+#
 # BatchMode вимикає будь-які запити пароля: краще чесний збій за секунду,
 # ніж прогін, що мовчки завис на невидимому запиті. ControlMaster тримає
 # одне зʼєднання на всі кроки — інакше кожен крок платив би за новий
@@ -3207,7 +3217,8 @@ class Runner:
             try:
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
-                                   capture_output=True, creationflags=CREATE_NO_WINDOW)
+                                   capture_output=True, stdin=subprocess.DEVNULL,
+                                   creationflags=CREATE_NO_WINDOW)
                 else:
                     p.terminate()
             except OSError:
@@ -3372,6 +3383,7 @@ class Runner:
                     self._proc = subprocess.Popen(
                         argv, stdout=subprocess.PIPE,
                         stderr=subprocess.DEVNULL, bufsize=0,
+                        stdin=subprocess.DEVNULL,           # NO_STDIN
                         creationflags=CREATE_NO_WINDOW,
                     )
                 except OSError as exc:
@@ -3594,7 +3606,8 @@ class Runner:
             self._proc = subprocess.Popen(
                 argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 bufsize=1, universal_newlines=True, encoding="utf-8",
-                errors="replace", creationflags=CREATE_NO_WINDOW,
+                errors="replace", stdin=subprocess.DEVNULL,   # NO_STDIN
+                creationflags=CREATE_NO_WINDOW,
             )
         except OSError as exc:
             return (False, str(exc))
@@ -3664,6 +3677,65 @@ def report_progress(done: int, total: int) -> None:
             pass
 
 
+class Cancelled(RuntimeError):
+    """The person stopped the transfer (the «Stop» button of the progress
+    window, set_cancel)."""
+
+
+def set_cancel(event) -> None:
+    """A threading.Event for the transfers of THIS thread: when it is set,
+    _pipe kills its process and raises Cancelled. None: no stop."""
+    _progress.cancel = event
+
+
+def cancelled() -> bool:
+    ev = getattr(_progress, "cancel", None)
+    return ev is not None and ev.is_set()
+
+
+def set_step(fn) -> None:
+    """fn(text) for the steps of THIS thread: the progress window shows the
+    text above the bar (e.g. which case of a list it downloads). None
+    switches it off."""
+    _progress.step = fn
+
+
+def report_step(text) -> None:
+    fn = getattr(_progress, "step", None)
+    if fn is not None:
+        try:
+            fn(text)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
+def set_phase(fn) -> None:
+    """fn(text) for the phases inside a step of THIS thread (unpack, a
+    question to the server): the progress window shows the text, with a
+    busy bar until the next report_progress. "" ends the phase. None
+    switches it off."""
+    _progress.phase = fn
+
+
+def report_phase(text) -> None:
+    fn = getattr(_progress, "phase", None)
+    if fn is not None:
+        try:
+            fn(text)
+        except Exception:                                   # noqa: BLE001
+            pass
+
+
+def _tar_progress(tar, path):
+    """The members of the open `tar` for extractall, with report_progress
+    over the bytes of the tar file `path` (the unpack of a large download
+    took seconds without a sign)."""
+    size = os.path.getsize(path)
+    for m in tar:
+        yield m
+        report_progress(m.offset_data + m.size, size)
+
+
 def progress_text(done: int, total: int, seconds: float):
     """«120 of 480 MB · 2.1 MB/s» (or without the total when it is 0)."""
     mb = 1024 * 1024
@@ -3700,7 +3772,7 @@ def _pipe(argv: list[str], stdin_path=None, stdout_path=None,
         return 0
     try:
         try:
-            p = subprocess.Popen(argv, stdin=fin,
+            p = subprocess.Popen(argv, stdin=fin or subprocess.DEVNULL,
                                  stdout=fout or subprocess.DEVNULL,
                                  stderr=errf, creationflags=CREATE_NO_WINDOW)
         except (OSError, subprocess.SubprocessError) as exc:
@@ -3713,6 +3785,10 @@ def _pipe(argv: list[str], stdin_path=None, stdout_path=None,
                 break
             except subprocess.TimeoutExpired:
                 pass
+            if cancelled():
+                p.kill()
+                p.wait()
+                raise Cancelled(tr("stopped"))
             if time.monotonic() - t0 > timeout:
                 p.kill()
                 p.wait()
@@ -3832,6 +3908,17 @@ def sync_to_ssh(backend: Backend, case_dir: str, name: str,
 SYNC_OUTPUTS = ("postProcessing", "log", "logs", "constant/polyMesh")
 
 
+def clear_local_results(dst: Path) -> None:
+    """Remove the results of a run from the local case (time folders except
+    0.orig, and SYNC_OUTPUTS) before the new ones come."""
+    for d in dst.iterdir() if dst.is_dir() else []:
+        name = d.name
+        if d.is_dir() and name not in ("0.orig",) and name.replace(".", "").isdigit():
+            shutil.rmtree(d, ignore_errors=True)
+    for rel in SYNC_OUTPUTS:
+        shutil.rmtree(dst / rel, ignore_errors=True)
+
+
 def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str) -> None:
     """Забирає результати з сервера.
 
@@ -3842,14 +3929,12 @@ def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str) -> None:
 
     Прибираємо саме перелічене, а не все підряд: у каталозі кейсу люди
     тримають і свої файли.
+
+    The old results go only AFTER the transfer came whole (2026-12-07):
+    before, a network failure or the «Stop» button in the middle of the
+    transfer left the case without its old results and without new ones.
     """
     dst = Path(case_dir)
-    for d in dst.iterdir() if dst.is_dir() else []:
-        name = d.name
-        if d.is_dir() and name not in ("0.orig",) and name.replace(".", "").isdigit():
-            shutil.rmtree(d, ignore_errors=True)
-    for rel in SYNC_OUTPUTS:
-        shutil.rmtree(dst / rel, ignore_errors=True)
     tmp = Path(tempfile.gettempdir()) / f"ofs-back-{Path(case_dir).name}.tar"
     # Часові каталоги перелічує сам сервер: імена наперед невідомі, а
     # шаблон [0-9]* збігся б і з чимось на кшталт «3d_model».
@@ -3876,25 +3961,34 @@ def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str) -> None:
         "tar cf - --exclude='postProcessing/studioLive*' $out",
         "du -cb --exclude='postProcessing/studioLive*' $out | tail -1")
     total = 0
+    # The phases show in the progress window (report_phase): without them
+    # the window showed «116 of 116 MB» for the unpack and the two questions
+    # to the server, and it looked like a hang.
+    report_phase(tr("Reading the size of the results on the server…"))
     src, out_ = _run(ssh_argv(backend.host, size_cmd), timeout=60)
     if src == 0:
         try:
             total = int(out_.split()[0])
         except (ValueError, IndexError):
             total = 0
-    rc, err = _pipe(ssh_argv(backend.host, listing), stdout_path=tmp,
-                    total=total)
+    report_phase("")
     try:
+        rc, err = _pipe(ssh_argv(backend.host, listing), stdout_path=tmp,
+                        total=total)
         if rc == 3:
             raise RuntimeError(tr("no results on the server: the run did "
                                "not get to a write"))
         if rc != 0:
             raise RuntimeError(tr("cannot get the results from the server: {v}", v=err.strip()[:200] or tr("code {rc}", rc=rc)))
+        clear_local_results(dst)
+        report_phase(tr("Unpacking the results…"))
         with tarfile.open(tmp, "r") as tar:
-            tar.extractall(dst)
+            tar.extractall(dst, members=_tar_progress(tar, tmp))
     finally:
         tmp.unlink(missing_ok=True)
+    report_phase(tr("Marking the run as downloaded on the server…"))
     mark_fetched(backend, remote_dir)
+    report_phase("")
 
 
 def mark_fetched(backend: Backend, remote_dir: str) -> None:

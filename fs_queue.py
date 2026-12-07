@@ -64,9 +64,12 @@ def runner_version() -> int:
 # --------------------------------------------------------------------------
 
 def _local_run(argv, stdin: "bytes | None", timeout: float):
-    p = subprocess.run(argv, input=stdin, stdout=subprocess.PIPE,
+    # No input: DEVNULL, not the stdin of the program (be.NO_STDIN).
+    feed = ({"input": stdin} if stdin is not None
+            else {"stdin": subprocess.DEVNULL})
+    p = subprocess.run(argv, stdout=subprocess.PIPE,
                        stderr=subprocess.PIPE, timeout=timeout,
-                       creationflags=be.CREATE_NO_WINDOW)
+                       creationflags=be.CREATE_NO_WINDOW, **feed)
     return p.returncode, p.stdout.decode("utf-8", "replace"), \
         p.stderr.decode("utf-8", "replace")
 

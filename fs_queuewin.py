@@ -885,11 +885,19 @@ def fetch_jobs(jobs: list, queue: str, say=None) -> "tuple[list, list]":
     """Download the results of ended jobs into their case folders (no Qt;
     the main window runs it in a thread). Same download as after «Run on
     Server» (fs_backend.sync_from_ssh). → (fetched case folders, [(job,
-    why)])."""
+    why)]).
+
+    The «Stop» button of the progress window (fs_backend.Cancelled): the
+    job in transfer and the jobs after it are not downloaded. The case in
+    transfer keeps its old results (sync_from_ssh removes them only after
+    a whole transfer)."""
     import os
     import fs_library as lib
     got, bad = [], []
-    for j in jobs:
+    for i, j in enumerate(jobs, 1):
+        if be.cancelled():
+            bad.append((j, tr("not downloaded: the download was stopped")))
+            continue
         d = j.get("case_dir", "")
         if not d or not os.path.isdir(d):
             bad.append((j, tr("the case folder {d} is not on this computer",
@@ -897,14 +905,16 @@ def fetch_jobs(jobs: list, queue: str, say=None) -> "tuple[list, list]":
             continue
         host = j.get("via") or j.get("host") or queue
         if say:
-            say(tr("Downloading {name} from {host}…", name=j.get("name", ""),
-                   host=host))
+            say(tr("Downloading {name} from {host} ({i} of {n})…",
+                   name=j.get("name", ""), host=host, i=i, n=len(jobs)))
         try:
             be.sync_from_ssh(be.Backend(kind="ssh", label=host, host=host),
                              j["dir"], d)
             lib.record_run(d, ok=True, note="queue " + str(j.get("id", "")),
                            server={"host": host, "dir": j["dir"]})
             got.append(d)
+        except be.Cancelled:
+            bad.append((j, tr("not downloaded: the download was stopped")))
         except Exception as exc:                          # noqa: BLE001
             bad.append((j, str(exc)))
     return got, bad

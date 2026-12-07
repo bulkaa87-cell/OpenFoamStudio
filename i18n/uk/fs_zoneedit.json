@@ -1,0 +1,12 @@
+{
+ "Box “{name}”, face {side}{axis}: {axis} = {value:.4g} m": "Коробка «{name}», грань {side}{axis}: {axis} = {value:.4g} м",
+ "Domain, {wall}: Z = {value:.4g} m": "Домен, {wall}: Z = {value:.4g} м",
+ "Domain, {wall}: {mult:.3g} L, {axis} = {value:.4g} m": "Домен, {wall}: {mult:.3g} L, {axis} = {value:.4g} м",
+ "wall\u0004bottom": "низ",
+ "wall\u0004ground": "земля",
+ "wall\u0004inlet": "вхід",
+ "wall\u0004outlet": "вихід",
+ "wall\u0004side Y+": "бік Y+",
+ "wall\u0004side Y-": "бік Y−",
+ "wall\u0004top": "верх"
+}

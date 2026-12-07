@@ -13,12 +13,15 @@ transportProperties. Звідти воно й береться, а що не з�
 
 from __future__ import annotations
 
+import copy
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 
+import fs_case as fc
 import fs_library as lib
 import fs_post as post
 import fs_views as fv
@@ -54,9 +57,11 @@ def _vector(text: str, key: str):
 def control_facts(case_dir: str | Path) -> dict:
     """Що можна знати про потік і тіла з system/controlDict.
 
-    Ключі (лише ті, що знайшлися): u_inf, rho, direction, a_ref, patches. Тіла —
-    найдовший список `patches (...)` серед блоків forceCoeffs: перший блок
-    зазвичай рахує сили на всьому тілі, а наступні — по частинах.
+    Ключі (лише ті, що знайшлися): u_inf, rho, direction, a_ref, l_ref, cofr,
+    application, patches, patch_words. Тіла — найдовший список
+    `patches (...)` серед блоків forceCoeffs: перший блок зазвичай рахує сили
+    на всьому тілі, а наступні — по частинах. `patch_words` — усі слова всіх
+    тих списків (імена, групи, шаблони на кшталт "body_.*"), без повторів.
     """
     text = _strip_comments(_read(Path(case_dir) / "system" / "controlDict"))
     out: dict = {}
@@ -69,6 +74,12 @@ def control_facts(case_dir: str | Path) -> dict:
     m = re.search(r"\bAref\s+" + RE_NUM, text)
     if m:
         out["a_ref"] = float(m.group(1))
+    m = re.search(r"\blRef\s+" + RE_NUM, text)
+    if m:
+        out["l_ref"] = float(m.group(1))
+    c = _vector(text, "CofR")
+    if c:
+        out["cofr"] = c
     d = _vector(text, "dragDir")
     if d and np.linalg.norm(d) > 0:
         out["direction"] = tuple(np.asarray(d) / np.linalg.norm(d))
@@ -83,7 +94,111 @@ def control_facts(case_dir: str | Path) -> dict:
             lists.append([w.strip("\"'") for w in m.group(1).split()])
     if lists:
         out["patches"] = max(lists, key=len)
+        out["patch_words"] = list(dict.fromkeys(w for ls in lists for w in ls))
     return out
+
+
+def boundary_patches(case_dir: str | Path) -> dict:
+    """{patch: (type, [groups])} from constant/polyMesh/boundary, in the order
+    of the file (the file is always ASCII)."""
+    text = _strip_comments(_read(Path(case_dir) / "constant" / "polyMesh"
+                                 / "boundary"))
+    out: dict = {}
+    for m in re.finditer(r"\n\s*([^\s{}()\";]+)\s*\{([^{}]*)\}", text):
+        name, body = m.group(1), m.group(2)
+        kind = re.search(r"\btype\s+(\w+)\s*;", body)
+        if name == "FoamFile" or not kind:
+            continue
+        groups = re.search(r"\binGroups\s+(?:List<word>\s*)?(?:\d+\s*)?"
+                           r"\(([^)]*)\)", body)
+        out[name] = (kind.group(1), groups.group(1).split() if groups else [])
+    return out
+
+
+def _selects(word: str, name: str, groups: list) -> bool:
+    """Does a word of `patches (...)` select this patch? Like OpenFOAM: the
+    name, a group of the patch, or a regular expression ("body_.*")."""
+    if word == name or word in groups:
+        return True
+    try:
+        return re.fullmatch(word, name) is not None
+    except re.error:
+        return False
+
+
+# Boundary types that are never a body.
+NOT_BODY_TYPES = {"empty", "symmetry", "symmetryPlane", "wedge", "cyclic",
+                  "cyclicAMI", "processor", "processorCyclic"}
+
+
+def body_names(case_dir: str | Path, words=()) -> list:
+    """The boundaries of the case that are bodies, in the order of the mesh.
+
+    First the patches that the words of forceCoeffs select (`patch_words`),
+    then the walls, then each boundary that is not the domain by its name or
+    its type. Better too much than an empty view.
+    """
+    bnd = boundary_patches(case_dir)
+    picked = [n for n, (_kind, groups) in bnd.items()
+              if any(_selects(w, n, groups) for w in words)]
+    if picked:
+        return picked
+    walls = [n for n, (kind, _g) in bnd.items()
+             if kind == "wall" and n not in NOT_BODIES]
+    if walls:
+        return walls
+    return [n for n, (kind, _g) in bnd.items()
+            if n not in NOT_BODIES and kind not in NOT_BODY_TYPES]
+
+
+def case_cfg(case_dir: str | Path, flow=None):
+    """Settings to SHOW the results of a case that has no settings of this
+    program (no `cfg` in studio.json: a case of a script, or made by hand).
+
+    The flow comes from the case: speed, density, direction, Aref, lRef and
+    CofR from the forceCoeffs blocks of system/controlDict, the viscosity from
+    constant/transportProperties, the solver from `application`. What the case
+    does not give comes from `flow` (the settings of the window). The bodies
+    are `body_names`. Rotating zones, engines and disks of the window do not
+    belong to this case: the settings have none.
+    """
+    facts = control_facts(case_dir)
+    cfg = fc.CaseCfg()
+    cfg.name = Path(case_dir).name
+    if flow is not None:
+        cfg.flow = copy.deepcopy(flow)
+    f = cfg.flow
+    if "u_inf" in facts:
+        f.u_inf = float(facts["u_inf"])
+    if "rho" in facts:
+        f.rho = float(facts["rho"])
+    if "a_ref" in facts:
+        f.a_ref = float(facts["a_ref"])
+    if "l_ref" in facts:
+        f.l_ref = float(facts["l_ref"])
+    if "cofr" in facts:
+        f.cofr = tuple(float(x) for x in facts["cofr"])
+    d = facts.get("direction")
+    if d is not None:
+        # FlowCfg.direction = (cos a cos b, sin b, sin a cos b).
+        f.aoa_deg = math.degrees(math.atan2(float(d[2]), float(d[0])))
+        f.aos_deg = math.degrees(math.asin(max(-1.0, min(1.0, float(d[1])))))
+    nu = kinematic_viscosity(case_dir)
+    if nu:
+        f.nu = float(nu)
+    app = str(facts.get("application", ""))
+    if app:
+        if app.startswith("rho"):
+            f.regime = "supersonic" if "Central" in app else "compressible"
+        else:
+            f.regime = "incompressible"
+        cfg.solver.steady = "simple" in app.lower()
+    names = body_names(case_dir, facts.get("patch_words") or ())
+    if names:
+        cfg.bodies = [fc.BodyPatch(name=n, stl_file="") for n in names]
+        cfg.split_patches = len(names) > 1
+        cfg.patch = names[0]
+    return cfg
 
 
 def kinematic_viscosity(case_dir: str | Path) -> float | None:

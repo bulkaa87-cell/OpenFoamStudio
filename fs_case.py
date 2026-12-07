@@ -1043,6 +1043,11 @@ class RefinementBox:
     # рівень — звідси: інакше кожен порух сцени повертав би його до
     # типового, і правити рівень було б неможливо.
     level_by_hand: bool = False
+    # The person moved a face of this box in the 3D view («Edit zones»,
+    # T54). The rebuild of the zone boxes then keeps these coordinates:
+    # a zone box has the same name after a rebuild, and without this flag
+    # sync_zone_boxes would put it back on the zone.
+    moved_by_hand: bool = False
 
     @property
     def volume(self) -> float:
@@ -1058,12 +1063,174 @@ class DomainCfg:
     """Розміри аеротруби у кратностях довжини тіла (вздовж потоку)."""
     upstream: float = 5.0
     downstream: float = 12.0
+    # The side Y- (before T54: both sides). `side_ymax` is the side Y+;
+    # None: the same as `side`, so an old project (one value for both
+    # sides) and a configuration that sets only `side` stay symmetric, and
+    # their blockMeshDict (the mesh key) does not change.
     side: float = 5.0
+    side_ymax: float | None = None
     above: float = 5.0
     below: float = 5.0
     base_cells_along_x: int = 40
     ground: bool = False          # zmin як стінка (ефект землі)
     ground_offset: float = 0.0    # абсолютна висота нижньої межі, якщо ground=True
+    # TILT OF THE WALLS (T54). Each wall can turn about one edge of the
+    # domain box by an angle in degrees. Positive: the wall turns out (the
+    # domain grows), negative: in. The hinge is the name of the adjacent
+    # wall whose edge the wall turns about ("zmin": the bottom edge). The
+    # walls stay planes, thus blockMesh gets one hex with 8 moved vertices.
+    # The names are ASCII ids: a project file keeps them.
+    tilt_xmin: float = 0.0
+    tilt_xmax: float = 0.0
+    tilt_ymin: float = 0.0
+    tilt_ymax: float = 0.0
+    tilt_zmin: float = 0.0
+    tilt_zmax: float = 0.0
+    hinge_xmin: str = "zmin"
+    hinge_xmax: str = "zmin"
+    hinge_ymin: str = "xmin"
+    hinge_ymax: str = "xmin"
+    hinge_zmin: str = "xmin"
+    hinge_zmax: str = "xmin"
+
+    @property
+    def side_plus(self) -> float:
+        """The side Y+ in body lengths (`side` if it is not set apart)."""
+        v = self.side_ymax
+        if v is None:
+            return self.side
+        try:
+            v = float(v)
+        except (TypeError, ValueError):
+            return self.side
+        return v if math.isfinite(v) and v > 0 else self.side
+
+    @property
+    def tilted(self) -> bool:
+        return any(abs(self.tilt(w)) > 1e-9 for w in WALLS)
+
+    def tilt(self, wall: str) -> float:
+        """The tilt of `wall` in degrees, limited to ±TILT_MAX_DEG."""
+        try:
+            a = float(getattr(self, "tilt_" + wall))
+        except (TypeError, ValueError):
+            return 0.0
+        if not math.isfinite(a):
+            return 0.0
+        return max(-TILT_MAX_DEG, min(TILT_MAX_DEG, a))
+
+    def hinge(self, wall: str) -> str:
+        """The edge (adjacent wall) about which `wall` turns."""
+        h = str(getattr(self, "hinge_" + wall, "") or "")
+        return h if h in HINGES[wall] else HINGE_DEFAULT[wall]
+
+
+# The six walls of the domain box: (axis, side). blockMesh patches:
+# xmin inlet, xmax outlet, zmin ground or farfield, the rest farfield.
+WALLS = ("xmin", "xmax", "ymin", "ymax", "zmin", "zmax")
+_WALL_AXIS = {"xmin": (0, -1), "xmax": (0, 1), "ymin": (1, -1),
+              "ymax": (1, 1), "zmin": (2, -1), "zmax": (2, 1)}
+# The edges about which a wall can turn: the four adjacent walls.
+HINGES = {w: tuple(h for h in WALLS if _WALL_AXIS[h][0] != _WALL_AXIS[w][0])
+          for w in WALLS}
+HINGE_DEFAULT = {"xmin": "zmin", "xmax": "zmin", "ymin": "xmin",
+                 "ymax": "xmin", "zmin": "xmin", "zmax": "xmin"}
+# THE LIMIT OF THE TILT, degrees. blockMesh divides the hex uniformly: a
+# wall tilted by θ shears the cells next to it by θ, and the shear falls
+# linearly to zero at the opposite wall. snappyHexMesh splits these cells
+# and keeps the shear. At 15° the non-orthogonality is at most 15° at the
+# wall and about 7° near the body: no non-orthogonal correctors are needed
+# (the usual threshold is 20-30°), far from the snappy limit maxNonOrtho 65.
+# The height of a cell changes by tan 15° = 0.27 of the wall length; the
+# divisions follow the longest edge, so the cells near the hinge get flat.
+# Measured (checkMesh, 2026-11-30): top +15° gives non-orthogonality max
+# 14.8°, average 7.1°, max skewness 0.37, max aspect ratio 1.45, Mesh OK.
+TILT_MAX_DEG = 15.0
+# The sides (min -1, max +1) of each vertex, in the blockMesh hex order.
+_HEX_SIDES = ((-1, -1, -1), (1, -1, -1), (1, 1, -1), (-1, 1, -1),
+              (-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1))
+# Faces of the hex, the vertex order gives the outward normal.
+HEX_FACES = {"xmin": (0, 4, 7, 3), "xmax": (1, 2, 6, 5),
+             "ymin": (0, 1, 5, 4), "ymax": (3, 7, 6, 2),
+             "zmin": (0, 3, 2, 1), "zmax": (4, 5, 6, 7)}
+_HEX_EDGES = (((0, 1), (3, 2), (4, 5), (7, 6)),
+              ((0, 3), (1, 2), (4, 7), (5, 6)),
+              ((0, 4), (1, 5), (2, 6), (3, 7)))
+
+
+def wall_planes(bounds, dom: "DomainCfg") -> dict:
+    """The plane of each wall: {wall: (axis, side, c, b, k, hb)}.
+
+    A wall on axis `a` is the plane p[a] = c + k * (p[b] - hb): `b` is the
+    axis of its hinge edge and `hb` the position of that edge. k = 0 for a
+    wall that is not tilted. The sign of k makes a positive angle turn the
+    wall out of the domain.
+    """
+    out = {}
+    for w in WALLS:
+        a, s = _WALL_AXIS[w]
+        c = bounds[2 * a + (1 if s > 0 else 0)]
+        h = dom.hinge(w)
+        b, t = _WALL_AXIS[h]
+        hb = bounds[2 * b + (1 if t > 0 else 0)]
+        k = s * -t * math.tan(math.radians(dom.tilt(w)))
+        out[w] = (a, s, c, b, k, hb)
+    return out
+
+
+def _solve3(m, r):
+    """Solve the 3x3 system m p = r (Cramer). None if it is singular."""
+    def det(x):
+        return (x[0][0] * (x[1][1] * x[2][2] - x[1][2] * x[2][1])
+                - x[0][1] * (x[1][0] * x[2][2] - x[1][2] * x[2][0])
+                + x[0][2] * (x[1][0] * x[2][1] - x[1][1] * x[2][0]))
+    d = det(m)
+    if abs(d) < 1e-12:
+        return None
+    out = []
+    for i in range(3):
+        mi = [[r[row] if col == i else m[row][col] for col in range(3)]
+              for row in range(3)]
+        out.append(det(mi) / d)
+    return tuple(out)
+
+
+def domain_hex(bounds, dom: "DomainCfg") -> list:
+    """The 8 vertices of the (tilted) domain in blockMesh order.
+
+    Each vertex is the point where three walls meet. With no tilt this is
+    exactly the corner of `bounds`.
+    """
+    planes = wall_planes(bounds, dom)
+    verts = []
+    for sides in _HEX_SIDES:
+        m = [[0.0] * 3 for _ in range(3)]
+        r = [0.0] * 3
+        for a in range(3):
+            w = WALLS[2 * a + (1 if sides[a] > 0 else 0)]
+            _a, _s, c, b, k, hb = planes[w]
+            m[a][a] = 1.0
+            m[a][b] -= k
+            r[a] = c - k * hb
+        p = _solve3(m, r)
+        if p is None:               # not possible within ±TILT_MAX_DEG
+            p = tuple(bounds[2 * a + (1 if sides[a] > 0 else 0)]
+                      for a in range(3))
+        verts.append(p)
+    return verts
+
+
+def hex_volume(verts) -> float:
+    """Volume of a hex with planar faces (divergence theorem)."""
+    vol = 0.0
+    for f in HEX_FACES.values():
+        p = [verts[i] for i in f]
+        for t in ((p[0], p[1], p[2]), (p[0], p[2], p[3])):
+            a, b, c = t
+            vol += (a[0] * (b[1] * c[2] - b[2] * c[1])
+                    - a[1] * (b[0] * c[2] - b[2] * c[0])
+                    + a[2] * (b[0] * c[1] - b[1] * c[0]))
+    return vol / 6.0
 
 
 WINDWARD_STL = "windward.stl"
@@ -1576,7 +1743,7 @@ class CaseCfg:
         xmin = self.bbox_min[0] - d.upstream * L
         xmax = self.bbox_max[0] + d.downstream * L
         ymin = self.bbox_min[1] - d.side * L
-        ymax = self.bbox_max[1] + d.side * L
+        ymax = self.bbox_max[1] + d.side_plus * L
         zmax = self.bbox_max[2] + d.above * L
         if d.ground:
             zmin = d.ground_offset
@@ -1618,7 +1785,28 @@ class CaseCfg:
         return (x1 - x0, y1 - y0, z1 - z0)
 
     @property
+    def domain_vertices(self) -> list:
+        """The 8 vertices of the domain in blockMesh order (with the tilt of
+        the walls). `bounds` stays the box before the tilt: the hinges and
+        the multiples of the panel are defined on it."""
+        return domain_hex(self.bounds, self.domain)
+
+    @property
+    def domain_envelope(self) -> tuple[float, float, float, float, float,
+                                       float]:
+        """The axis-aligned box around the tilted domain."""
+        if not self.domain.tilted:
+            return self.bounds
+        v = self.domain_vertices
+        out = []
+        for a in range(3):
+            out += [min(p[a] for p in v), max(p[a] for p in v)]
+        return tuple(out)
+
+    @property
     def domain_volume(self) -> float:
+        if self.domain.tilted:
+            return abs(hex_volume(self.domain_vertices))
         sx, sy, sz = self.domain_size
         return sx * sy * sz
 
@@ -1632,11 +1820,72 @@ class CaseCfg:
     def block_divisions(self) -> tuple[int, int, int]:
         h = self.base_cell
         sx, sy, sz = self.domain_size
+        if self.domain.tilted:
+            # A tilted wall makes the edges along an axis of different
+            # length. The division follows the LONGEST edge: the cells
+            # there stay at the background size, the others get smaller.
+            v = self.domain_vertices
+            sx, sy, sz = (max(math.dist(v[i], v[j]) for i, j in edges)
+                          for edges in _HEX_EDGES)
         return (
             max(1, int(round(sx / h))),
             max(1, int(round(sy / h))),
             max(1, int(round(sz / h))),
         )
+
+    def wall_clearance(self, point) -> float:
+        """The smallest distance from `point` to a wall of the (tilted)
+        domain, as a part of the domain size along the axis of that wall.
+        Negative: the point is outside."""
+        sizes = self.domain_size
+        if min(sizes) <= 0:
+            return 0.0
+        best = math.inf
+        for _w, (a, s, c, b, k, hb) in wall_planes(self.bounds,
+                                                   self.domain).items():
+            f = s * (point[a] - c - k * (point[b] - hb))
+            best = min(best, -f / math.sqrt(1.0 + k * k) / sizes[a])
+        return best
+
+    def guard_domain(self) -> list[tuple[str, str]]:
+        """Checks of the tilted walls (T54)."""
+        out: list[tuple[str, str]] = []
+        d = self.domain
+        for w in WALLS:
+            try:
+                raw = float(getattr(d, "tilt_" + w))
+            except (TypeError, ValueError):
+                raw = 0.0
+            if abs(raw) > TILT_MAX_DEG + 1e-9:
+                out.append(("warn", tr(
+                    "The tilt of the wall {wall} is {angle:.1f}°: the "
+                    "limit is ±{limit:.0f}°, the mesh uses {used:.1f}°.",
+                    wall=w, angle=raw, limit=TILT_MAX_DEG, used=d.tilt(w))))
+        if not d.tilted:
+            return out
+        v = self.domain_vertices
+        for edges in _HEX_EDGES:
+            for i, j in edges:
+                if math.dist(v[i], v[j]) <= 1e-9:
+                    out.append(("bad", tr(
+                        "The tilted walls cross each other: make the "
+                        "tilt smaller or the domain larger.")))
+                    return out
+        lo, hi = self.bbox_min, self.bbox_max
+        corners = [(x, y, z) for x in (lo[0], hi[0]) for y in (lo[1], hi[1])
+                   for z in (lo[2], hi[2])]
+        worst = min(self.wall_clearance(p) for p in corners)
+        cell = self.base_cell / max(min(self.domain_size), 1e-30)
+        if worst <= 0:
+            out.append(("bad", tr(
+                "The body is not completely inside the domain: a tilted "
+                "wall cuts it. Make the tilt smaller or the distance to "
+                "that wall larger.")))
+        elif worst < cell:
+            out.append(("warn", tr(
+                "A tilted wall is nearer to the body than one background "
+                "cell.")))
+        return out
 
     @property
     def surface_cell(self) -> float:
@@ -1723,11 +1972,10 @@ class CaseCfg:
         sx, sy, sz = self.domain_size
         if min(sx, sy, sz) <= 0:
             return 0.0
-        x0, x1, y0, y1, z0, z1 = self.bounds
         px, py, pz = point
-        wall = min((px - x0) / sx, (x1 - px) / sx,
-                   (py - y0) / sy, (y1 - py) / sy,
-                   (pz - z0) / sz, (z1 - pz) / sz)
+        # The walls can be tilted (T54): the distance goes to their planes.
+        # With no tilt this is (px - x0) / sx ... (z1 - pz) / sz.
+        wall = self.wall_clearance(point)
         if wall <= 0:
             return 0.0
         body = max((self.bbox_min[0] - px) / sx, (px - self.bbox_max[0]) / sx,
@@ -1786,7 +2034,8 @@ class CaseCfg:
     @property
     def location_outside_mesh(self) -> tuple[float, float, float]:
         """Точка свідомо поза доменом — для детекції витоків snappy."""
-        x0, x1, y0, y1, z0, z1 = self.bounds
+        # The envelope, not `bounds`: a wall tilted out goes past `bounds`.
+        x0, x1, y0, y1, z0, z1 = self.domain_envelope
         sx, sy, sz = self.domain_size
         return (x0 - 0.13 * sx, y0 - 0.17 * sy, z0 - 0.19 * sz)
 
@@ -3372,8 +3621,12 @@ class CaseCfg:
         # прибрали, — і мовчки, бо помилкою це ніде не вважається.
         others = [b for b in self.mesh.boxes
                   if b.name not in mine and b.source != "zone"]
-        for box in fresh:
+        for i, box in enumerate(fresh):
             old = was.get(box.name)
+            if old is not None and old.moved_by_hand:
+                # The person moved its faces in 3D (T54): keep it all.
+                fresh[i] = old
+                continue
             if old is not None and old.level_by_hand:
                 box.level, box.level_by_hand = old.level, True
         self.mesh.boxes = others + fresh
@@ -3505,25 +3758,16 @@ class CaseCfg:
 # ==========================================================================
 
 def block_mesh_dict(cfg: CaseCfg) -> str:
-    x0, x1, y0, y1, z0, z1 = cfg.bounds
     nx, ny, nz = cfg.block_divisions
 
-    verts = [
-        (x0, y0, z0), (x1, y0, z0), (x1, y1, z0), (x0, y1, z0),
-        (x0, y0, z1), (x1, y0, z1), (x1, y1, z1), (x0, y1, z1),
-    ]
+    # The corners of `bounds`, or the moved corners of the tilted walls
+    # (T54). The walls stay planes, so one hex block is still valid.
+    verts = cfg.domain_vertices
     v = "\n".join("    " + _vec(p) for p in verts)
 
     # Порядок вершин кожної грані дає нормаль ЗА правилом правої руки назовні
     # домену — цього вимагає blockMesh.
-    faces = {
-        "xmin": "(0 4 7 3)",
-        "xmax": "(1 2 6 5)",
-        "ymin": "(0 1 5 4)",
-        "ymax": "(3 7 6 2)",
-        "zmin": "(0 3 2 1)",
-        "zmax": "(4 5 6 7)",
-    }
+    faces = {w: "(%d %d %d %d)" % f for w, f in HEX_FACES.items()}
 
     far = [faces["ymin"], faces["ymax"], faces["zmax"]]
     boundary = [
