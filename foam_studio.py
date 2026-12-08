@@ -1478,9 +1478,14 @@ class _BusyReceiver(QtCore.QObject):
     жити в потоці вікна.
     """
 
-    def __init__(self, loop: QtCore.QEventLoop):
+    def __init__(self, loop: QtCore.QEventLoop, on_answer=None):
         super().__init__()
         self.loop = loop
+        # on_answer(): runs at once when the job answers (_off_thread removes
+        # its progress window there). loop.quit() alone is not enough: when a
+        # modal box opened inside the loop, exec() returns only after that
+        # box closes (2026-12-08).
+        self.on_answer = on_answer
         self.result = None
         self.exc = None
         self.answered = False
@@ -1489,6 +1494,8 @@ class _BusyReceiver(QtCore.QObject):
     def take(self, result, exc):
         self.result, self.exc = result, exc
         self.answered = True
+        if self.on_answer is not None:
+            self.on_answer()
         self.loop.quit()
 
 
@@ -4377,7 +4384,6 @@ class MainWindow(QtWidgets.QMainWindow):
             return job()
         self._busy_depth += 1
         loop = QtCore.QEventLoop(self)
-        got = _BusyReceiver(loop)
         # `stop`: the text of a «Stop» button. The job then ends at its next
         # check of fs_backend.cancelled() (a transfer: within 0.3 s).
         stop_ev = threading.Event() if stop else None
@@ -4386,12 +4392,28 @@ class MainWindow(QtWidgets.QMainWindow):
         thread.setObjectName("busy")
         worker.moveToThread(thread)
         thread.started.connect(worker.run)
-        worker.done.connect(got.take)
         if stop_ev is None:
             box = QtWidgets.QProgressDialog(text, "", 0, 0, self)
             box.setCancelButton(None)
         else:
             box = _StopBox(text, stop, self)
+        ended = {"box": box, "stopped": False}
+
+        def drop_box():
+            """Remove the progress window, one time: when the job answers
+            (_BusyReceiver), or at the end of the loop."""
+            b = ended.pop("box", None)
+            if b is None:
+                return
+            # Read «Stop» before the box goes: _drop_progress closes the
+            # box, and that close is not a click of the person.
+            ended["stopped"] = stop_ev is not None and stop_ev.is_set()
+            if stop_ev is not None:
+                b.job_over = True
+            _drop_progress(b)
+
+        got = _BusyReceiver(loop, on_answer=drop_box)
+        worker.done.connect(got.take)
         box.setWindowTitle("OpenFOAM Studio")
         box.setWindowModality(QtCore.Qt.WindowModal)
         box.setMinimumDuration(400)
@@ -4410,16 +4432,23 @@ class MainWindow(QtWidgets.QMainWindow):
         if stop_ev is not None:
             box.stop_asked.connect(stop_ev.set)
             box.stop_asked.connect(shown.stopping)
+            # A job with «Stop» (a download) shows its box at once. Here
+            # QProgressDialog shows itself only after 4 s: the timer of its
+            # constructor (setMinimumDuration does not restart it with the
+            # range 0..0, see _drop_progress). For 4 s a download showed
+            # nothing, and the main window and the «Runs» window took
+            # clicks: «Connect» opened its modal «Wait» box in this loop,
+            # the progress box came over it 4 s later and blocked it, and
+            # neither box could close (2026-12-08, also drop_box and
+            # _runs_action). Other jobs keep the delay: the first show of
+            # the box costs the window thread ~0.3 s (test_responsive).
+            box.show()
         thread.start()
         try:
             loop.exec()
         finally:
-            # Read «Stop» before the box goes: _drop_progress closes the
-            # box, and that close is not a click of the person.
-            stopped = stop_ev is not None and stop_ev.is_set()
-            if stop_ev is not None:
-                box.job_over = True
-            _drop_progress(box)
+            drop_box()
+            stopped = ended["stopped"]
             thread.quit()
             if got.answered:
                 thread.wait()
@@ -7414,11 +7443,14 @@ class MainWindow(QtWidgets.QMainWindow):
         """The «Runs» window (not modal): the plan of the queue and the runs
         on the servers (T49b)."""
         if self._queue_win is None:
+            act = self._runs_action
             self._queue_win = fs_queuewin.RunsWindow(
                 self, self.queue_watch,
-                add_case=lambda nb: self.queue_add(series=False, not_before=nb),
-                add_series=lambda nb: self.queue_add(series=True, not_before=nb),
-                fetch=self.queue_fetch, connect=self._runs_connect,
+                add_case=act(lambda nb: self.queue_add(series=False,
+                                                       not_before=nb)),
+                add_series=act(lambda nb: self.queue_add(series=True,
+                                                         not_before=nb)),
+                fetch=act(self.queue_fetch), connect=act(self._runs_connect),
                 hosts=self._runs_hosts, snapshot=self.runs_snapshot)
         shown = self._queue_win.isVisible()
         self._queue_win.show()           # a new show reads all (showEvent)
@@ -7449,11 +7481,41 @@ class MainWindow(QtWidgets.QMainWindow):
             if self._queue_win is not None:
                 self._queue_win._fill_runs()
 
+    def _runs_action(self, fn):
+        """A callback of the «Runs» window that does nothing while a job of
+        this window runs (_off_thread): it only writes a note in the «Runs»
+        window. A modal box or a second job would start inside the loop of
+        that job, and the progress window of the job stayed up until that box
+        closed (2026-12-08)."""
+        def call(*args, **kw):
+            if self._busy_depth:
+                self._runs_note(tr("The main window is busy (see its progress "
+                                   "window). Try again when the job ends."))
+                return None
+            return fn(*args, **kw)
+        return call
+
+    def _runs_note(self, text) -> None:
+        """A note in the «Runs» window (else in the status bar)."""
+        w = self._queue_win
+        if w is not None and w.isVisible():
+            w.lbl_status.setText(text)
+        else:
+            self.statusBar().showMessage(text, 10000)
+
+    def _runs_parent(self):
+        """The parent of a box that comes from the «Runs» window: that
+        window, when it is open. A box of the main window can open behind
+        it, and the person does not see it (2026-12-08)."""
+        w = self._queue_win
+        return w if w is not None and w.isVisible() else self
+
     def _runs_connect(self, session) -> None:
         """«Connect» in the «Runs» window: like «Connect to Run» before."""
         if self.thread is not None and self.thread.isRunning():
             QtWidgets.QMessageBox.information(
-                self, tr("Wait"), tr("Stop the current run first."))
+                self._runs_parent(), tr("Wait"),
+                tr("Stop the current run first."))
             return
         self.run_guard.connect_run(session, user=True)
         self.raise_()
@@ -8398,14 +8460,17 @@ class MainWindow(QtWidgets.QMainWindow):
         case_dir = (self.worker.case_dir if self.worker else "") or self.case_dir
         if not case_dir or not os.path.isdir(case_dir):
             return
-        backend = self.panel_run.current_backend()
+        wb = getattr(self.worker, "backend", None) if self.worker else None
+        # The backend of the run itself. A run that the window attached to on
+        # a server is not on the backend of the «Run» tab: k300_zcd0_0 on
+        # farlands got «WSL / Ubuntu v2512» (2026-12-08).
+        backend = wb if wb is not None else self.panel_run.current_backend()
         try:
             coeffs = post.summarise_coeffs(be.read_force_coeffs(case_dir),
                                            steady=self._case_steady(case_dir))
         except OSError:
             coeffs = {}
         # The folder of this run on the server (T43, be.run_server_dir).
-        wb = getattr(self.worker, "backend", None) if self.worker else None
         server = ({"host": wb.host, "dir": self.worker.native_dir}
                   if wb is not None and wb.kind == "ssh"
                   and getattr(self.worker, "native_dir", "") else None)
@@ -8422,7 +8487,8 @@ class MainWindow(QtWidgets.QMainWindow):
                 cells=st.cells if st else 0,
                 converged=bool(st and st.converged),
                 coeffs=coeffs,
-                backend=f"{backend.label} {backend.version}" if backend else "",
+                backend=(f"{backend.label} {backend.version}".strip()
+                         if backend else ""),
                 backend_id=backend.id if backend else "",
                 layers=st.layer_coverage if st else -1.0,
                 server=server,

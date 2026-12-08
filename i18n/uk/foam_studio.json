@@ -406,6 +406,7 @@
  "The key is now {now}, after opening it was {baseline}. Rebuild the mesh (~{snappy_minutes} min on the server) or use the mesh from the project anyway?": "Ключ зараз {now}, після відкриття був {baseline}. Перебудувати сітку (~{snappy_minutes} хв на сервері) чи однаково взяти сітку з проєкту?",
  "The last drag is undone.": "Останнє перетягування скасовано.",
  "The layer settings were changed after the run, so the advice is no longer valid. Run again to get a new one.": "Налаштування шарів змінено після прогону, тож порада вже не діє. Запустіть ще раз, щоб отримати нову.",
+ "The main window is busy (see its progress window). Try again when the job ends.": "Головне вікно зайняте (дивіться його вікно поступу). Спробуйте знову, коли робота скінчиться.",
  "The mesh is already saved, but the solver does not have enough memory for it: only a smaller mesh will help (it must be built). ": "Сітка вже збережена, але розвʼязувачу на ній тісно: допоможе лише менша сітка (її доведеться будувати). ",
  "The mesh is too coarse for this propeller": "Сітка завгруба для цього гвинта",
  "The mesh settings or the geometry are no longer the same as when the project was opened, although the fields were locked (this happens after changes the program makes itself).": "Налаштування сітки чи геометрія вже не ті, з якими відкрито проєкт, хоча поля були замкнені (так буває після змін, які робить сама програма).",
