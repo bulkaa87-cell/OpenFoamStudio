@@ -124,7 +124,8 @@ def ssh_argv(host: str, command: str) -> list[str]:
 # The same way as the distributed run (rust/foamdist, Engine::run): each
 # OpenFOAM command runs in `<engine> run --rm` of the image, with the
 # OpenFOAM bashrc of the image. Differences from foamdist:
-# - The folder $HOME/openfoam-studio is mounted at the SAME path, and the
+# - The folder $HOME/openfoam-studio and the runs folder (fs_paths.
+#   run_roots) are mounted at the SAME path, and the
 #   container starts in the current folder. Thus the paths in the commands
 #   (the case, the mesh store) are the same inside and outside, and
 #   `signal_script` finds the processes by their working folder (the
@@ -147,11 +148,19 @@ def _shq(text: str) -> str:
     return "'" + text.replace("'", "'\\''") + "'"
 
 
+def container_mounts() -> str:
+    """The -v options of a container: CONTAINER_ROOT and the runs folder
+    (fs_paths.run_roots), each at the same path inside."""
+    roots = [CONTAINER_ROOT] + [r for r in fs_paths.run_roots()
+                                if r != CONTAINER_ROOT]
+    return " ".join(f'-v "{r}:{r}:z"' for r in roots)
+
+
 def container_run(engine: str, image: str, script: str) -> str:
     """bash: run `script` (bash text) in `image`, in the current folder.
 
     The bashrc of the image comes first. The current folder must be inside
-    CONTAINER_ROOT (the cases of the program are there).
+    CONTAINER_ROOT or the runs folder (the cases of the program are there).
     """
     if engine not in CONTAINER_ENGINES:
         raise ValueError(engine)
@@ -166,7 +175,7 @@ def container_run(engine: str, image: str, script: str) -> str:
     return (f'{engine} run --rm --network=host --ipc=host '
             f'--label {CONTAINER_LABEL} {user} -e HOME="$HOME" '
             f'-e {CONTAINER_HWLOC} '
-            f'-v "{CONTAINER_ROOT}:{CONTAINER_ROOT}:z" -w "$PWD" '
+            f'{container_mounts()} -w "$PWD" '
             f'--entrypoint bash {_shq(image)} -c {_shq(inner)}')
 
 
@@ -2603,7 +2612,14 @@ def read_blocks(stream, chunk: int = 1 << 20):
         yield text[:cut]
 
 STUDIO = "studio"
+# The program folder; the runs can also be in the runs folder of the
+# settings (session_dirs).
 SESSION_ROOT = fs_paths.REMOTE_ROOT
+
+
+def session_dirs() -> str:
+    """bash words: the folders of all runs (the run roots of fs_paths)."""
+    return " ".join(f'"{r}"/*' for r in fs_paths.run_roots())
 # Скільки секунд чекати між опитуваннями стану, поки читаємо журнал.
 ATTACH_POLL = 2
 
@@ -3059,7 +3075,7 @@ def list_sessions(backend: Backend) -> list[RemoteSession]:
     if backend.kind != "ssh":
         return []
     rc, out = _run(ssh_argv(backend.host,
-                            _session_probe(f'"{SESSION_ROOT}"/*')), timeout=45)
+                            _session_probe(session_dirs())), timeout=45)
     if rc != 0:
         raise RuntimeError(out.strip()[:300] or tr("the server did not reply"))
     found = [s for s in (_parse_session(ln, backend.host)
@@ -3828,22 +3844,31 @@ def _run_lines(argv: list[str], on_line, timeout: int = 900) -> int:
 
 
 def remote_dir_for(name: str) -> str:
-    """The folder of the run `name` on a server or in WSL (bash text)."""
-    return f"{fs_paths.REMOTE_ROOT}/{name}"
+    """The folder of the run `name` on a server or in WSL (bash text): in
+    the runs folder of the settings (fs_paths.runs_root)."""
+    return f"{fs_paths.runs_root()}/{name}"
 
 
 def remote_shown(name: str) -> str:
     """The folder of the run `name` in a text for the person."""
-    return f"{fs_paths.REMOTE_SHOWN}/{name}"
+    return f"{fs_paths.runs_shown()}/{name}"
+
+
+def shown_dir(remote_dir: str) -> str:
+    """A server folder (bash text or a full path) for the person: «~/…»
+    in place of «$HOME/…»."""
+    d = str(remote_dir or "")
+    return "~" + d[len("$HOME"):] if d.startswith("$HOME") else d
 
 
 def server_case_names(backend: Backend) -> set[str]:
-    """Names in ~/openfoam-studio on the server (ssh) or in WSL (T43).
+    """Names in the runs folder on the server (ssh) or in WSL (T43).
 
     A new run must not take one of them (fs_caseguard.new_run_name).
     Exception: the server did not answer.
     """
-    cmd = f'ls -1A "{SESSION_ROOT}" 2>/dev/null; echo "@@FS names-end"'
+    cmd = (f'ls -1A "{fs_paths.runs_root()}" 2>/dev/null; '
+           'echo "@@FS names-end"')
     if backend.kind == "ssh":
         rc, out = _run(ssh_argv(backend.host, cmd), timeout=45)
     elif backend.kind == "wsl":
@@ -3919,7 +3944,38 @@ def clear_local_results(dst: Path) -> None:
         shutil.rmtree(dst / rel, ignore_errors=True)
 
 
-def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str) -> None:
+def _results_listing(remote_dir: str, whole: bool) -> str:
+    """bash: a tar stream of the results of `remote_dir` (sync_from_ssh).
+    `whole`: also the inputs (system, constant, 0.orig) — for a local folder
+    without the case (a run from another folder, computer or agent)."""
+    outputs = [r for r in SYNC_OUTPUTS if not (whole and r.startswith(
+        "constant/"))]
+    inputs = [r for r in SYNC_INPUTS if whole and r not in ("Allrun",
+                                                              "Allclean")]
+    # Часові каталоги перелічує сам сервер: імена наперед невідомі, а
+    # шаблон [0-9]* збігся б і з чимось на кшталт «3d_model».
+    # Only time 0 and the LAST time: the run reconstructs only the last one,
+    # and the other times that the «Times from Server» dialog reconstructed
+    # on the server (T40) are 0.5 GB each — the person downloads them there,
+    # on request.
+    return (
+        f'cd "{remote_dir}" || exit 1; shopt -s nullglob; out=""; ts=""; '
+        'for d in [0-9]*/; do n=${d%/}; '
+        'case "$n" in ""|*[!0-9.]*) continue;; esac; '
+        'if [ "$n" = 0 ]; then out="$out 0"; else ts="$ts $n"; fi; done; '
+        'last=$(printf "%s\\n" $ts | sort -g | tail -1); '
+        '[ -n "$last" ] && out="$out $last"; '
+        + "".join(f'[ -e "{r}" ] && out="$out {r}"; '
+                  for r in outputs + inputs)
+        # Проміжні поверхні (fs_live) лишаються на сервері: це десятки МБ на
+        # кожен запис, а після прогону є повні зрізи.
+        + '[ -z "$out" ] && exit 3; '
+        "tar cf - --exclude='postProcessing/studioLive*' $out"
+    )
+
+
+def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str,
+                  whole: "bool | None" = None) -> None:
     """Забирає результати з сервера.
 
     Спершу прибирає СТАРІ результати на нашому боці, і лише потім
@@ -3933,28 +3989,16 @@ def sync_from_ssh(backend: Backend, remote_dir: str, case_dir: str) -> None:
     The old results go only AFTER the transfer came whole (2026-12-07):
     before, a network failure or the «Stop» button in the middle of the
     transfer left the case without its old results and without new ones.
+
+    `whole`: also download the inputs of the case. None: when the local
+    folder has no system/controlDict (a new folder for a run that started
+    from another folder, another computer or an agent).
     """
     dst = Path(case_dir)
+    if whole is None:
+        whole = not (dst / "system" / "controlDict").is_file()
     tmp = Path(tempfile.gettempdir()) / f"ofs-back-{Path(case_dir).name}.tar"
-    # Часові каталоги перелічує сам сервер: імена наперед невідомі, а
-    # шаблон [0-9]* збігся б і з чимось на кшталт «3d_model».
-    # Only time 0 and the LAST time: the run reconstructs only the last one,
-    # and the other times that the «Times from Server» dialog reconstructed
-    # on the server (T40) are 0.5 GB each — the person downloads them there,
-    # on request.
-    listing = (
-        f'cd "{remote_dir}" || exit 1; shopt -s nullglob; out=""; ts=""; '
-        'for d in [0-9]*/; do n=${d%/}; '
-        'case "$n" in ""|*[!0-9.]*) continue;; esac; '
-        'if [ "$n" = 0 ]; then out="$out 0"; else ts="$ts $n"; fi; done; '
-        'last=$(printf "%s\\n" $ts | sort -g | tail -1); '
-        '[ -n "$last" ] && out="$out $last"; '
-        + "".join(f'[ -e "{r}" ] && out="$out {r}"; ' for r in SYNC_OUTPUTS)
-        # Проміжні поверхні (fs_live) лишаються на сервері: це десятки МБ на
-        # кожен запис, а після прогону є повні зрізи.
-        + '[ -z "$out" ] && exit 3; '
-        "tar cf - --exclude='postProcessing/studioLive*' $out"
-    )
+    listing = _results_listing(remote_dir, whole)
     # The size first (for the progress bar): the same list, du instead of
     # tar. No answer: the bar shows the bytes without a percent.
     size_cmd = listing.replace(
@@ -4029,7 +4073,7 @@ def run_server_dir(case_dir: str, run: "dict | None" = None) -> tuple[str, str]:
 
 def sync_to_wsl(backend: Backend, case_dir: str, name: str,
                 own: bool = False) -> str:
-    """Копіює вхідні дані кейсу в ~/openfoam-studio/<name> і повертає шлях.
+    """Копіює вхідні дані кейсу в <runs folder>/<name> і повертає шлях.
 
     Робота через /mnt/x іде по 9p і на файлових операціях втрачає в рази,
     тому для реальних прогонів кейс варто тримати в рідній ФС.
@@ -4039,7 +4083,7 @@ def sync_to_wsl(backend: Backend, case_dir: str, name: str,
     dst = remote_dir_for(name)
     items = " ".join(f'"{src}/{item}"' for item in SYNC_INPUTS)
     # T43: the old folder goes only when fs_caseguard lets it.
-    cmd = f'mkdir -p "{fs_paths.REMOTE_ROOT}"; ' + guard.guarded(dst, (
+    cmd = f'mkdir -p "{fs_paths.runs_root()}"; ' + guard.guarded(dst, (
         f'rm -rf "{dst}" && '
         f'mkdir -p "{dst}" && '
         # Наявні елементи копіюємо, відсутніх не вимагаємо: Allclean чи

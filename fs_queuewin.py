@@ -815,8 +815,8 @@ class RunsWindow(QtWidgets.QDialog):
             self.lbl_status.setText(tr("{name} is in the queue again as "
                                        "{ids} ({dir}).", name=j.get("name", ""),
                                        ids=", ".join(ids), dir=j.get("dir", "")))
-        self._run(tr("Uploading {name} to {host} for the queue…",
-                     name=row.name, host=row.host), job, then)
+        self._run(tr("Uploading {src} to {host} for the queue…",
+                     src=row.case_dir, host=row.host), job, then)
 
     def _remove(self) -> None:
         rows = self.selected_rows()
@@ -905,8 +905,10 @@ def fetch_jobs(jobs: list, queue: str, say=None) -> "tuple[list, list]":
             continue
         host = j.get("via") or j.get("host") or queue
         if say:
-            say(tr("Downloading {name} from {host} ({i} of {n})…",
-                   name=j.get("name", ""), host=host, i=i, n=len(jobs)))
+            say(tr("Downloading {name} ({i} of {n})\nfrom {host}:{dir}\n"
+                   "to {dst}…", name=j.get("name", ""), host=host,
+                   dir=be.shown_dir(j.get("dir", "")), dst=d, i=i,
+                   n=len(jobs)))
         try:
             be.sync_from_ssh(be.Backend(kind="ssh", label=host, host=host),
                              j["dir"], d)

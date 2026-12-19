@@ -1,6 +1,6 @@
 {
  "Done: {case}": "Готово: {case}",
- "Downloading the results of {dir} from {host}…": "Завантаження результатів {dir} з {host}…",
+ "Downloading the results from {host}:{dir} to {dst}…": "Завантаження результатів з {host}:{dir} у {dst}…",
  "Error: {e}": "Помилка: {e}",
  "Give --on: the machine of the run.": "Дайте --on: машину прогону.",
  "Give --up, --down, --top or --to N.": "Дайте --up, --down, --top або --to N.",

@@ -603,7 +603,8 @@ def prepare_case(case_dir: str, *, on: str, queue: str, groups=None,
         _copy_inputs(src, run_dir)
         cfg.name = new
         lib.write_manifest(run_dir, cfg, stl_source=data.get("stl_source", ""))
-    say(tr("Uploading the case to {host}…", host=host))
+    say(tr("Uploading the case {src} to {host}:{dst}…", src=run_dir,
+           host=host, dst=be.remote_shown(run_dir.name)))
     remote_dir = be.sync_to_ssh(backend, str(run_dir), run_dir.name)
     lib.set_server(run_dir, backend.host, remote_dir)
     mkey = be.mesh_key(str(run_dir)) if be.mesh_cache_supported(backend) else ""

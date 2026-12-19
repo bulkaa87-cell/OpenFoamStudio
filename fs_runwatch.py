@@ -94,7 +94,7 @@ def probe(host: str, dirs, run=None) -> "list[be.RemoteSession] | None":
 
 def discover(host: str, run=None) -> "list[be.RemoteSession] | None":
     """All sessions on the server. None: the server did not reply."""
-    return _ask(host, f'"{be.SESSION_ROOT}"/*', run=run)
+    return _ask(host, be.session_dirs(), run=run)
 
 
 class Backoff:

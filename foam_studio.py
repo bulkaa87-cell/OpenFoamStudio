@@ -73,12 +73,20 @@ import fs_slicebar as slicebar
 import fs_statusbar as sbar
 import fs_views as fv
 import fs_viewcase as vc
+import fs_walltau as walltau
 import fs_yplus as fy
 import fs_fmt as fmt
 import fs_zoneedit as zedit
 from fs_i18n import tr
 
 import fs_paths
+
+# The «3D» view is the package foamview of MeshFix Studio (fs_shared.py): the
+# same code in both programs. fs_view3d is foamview.level, configured for
+# OpenFOAM Studio (the cache folder of the probe, the 3D level of the
+# settings): import it before the first view.
+import fs_view3d  # noqa: F401,E402
+_vp = fs_shared.module("foamview.viewport")
 
 # Program files (help pages): read only in an installed copy.
 APP_DIR = fs_paths.program_dir()
@@ -95,6 +103,20 @@ DEFAULT_CASES = DATA_DIR / "cases"
 # потім відкриє програму.
 SETTINGS_ORG = "OpenFOAM Studio"
 SETTINGS_APP = "ui"
+
+
+class _SettingsStore:
+    """fs_settings with the two calls of QSettings that the shared
+    foamview.viewport.LookMenu uses (View > Visual Style, Ambient
+    Occlusion, Cavity)."""
+
+    @staticmethod
+    def value(key: str, default=None):
+        return fset.get(key, default)
+
+    @staticmethod
+    def setValue(key: str, value) -> None:                  # noqa: N802
+        fset.set(key, value)
 
 
 def _flag(value, default: bool) -> bool:
@@ -118,51 +140,20 @@ BIG_MESH = 200_000
 LEAVE_JOB_MS = 2000
 NEWLINE = chr(10)
 
-COL_BODY = "#b9c4cf"
+# The colours of the problem layers and of the selection: the shared view
+# (foamview.viewport) has them, fs_meshfix_app uses them.
+COL_HOLE = _vp.COL_HOLE
+COL_FLIP = _vp.COL_FLIP        # грані вивернутих частин
+COL_NM = _vp.COL_NM            # non-manifold ребра
+COL_DEGEN = _vp.COL_DEGEN      # вироджені трикутники
+COL_SELECTED = _vp.COL_SELECTED  # the selected model / refinement box
+# The layers of OpenFOAM Studio.
 COL_DOMAIN = "#5a7d9a"
 COL_BOX = "#d49a3a"
 COL_POINT = "#3fa34d"
 COL_FLOW = "#c0504d"
-COL_HOLE = "#ff2d2d"
-COL_FLIP = "#e252d8"      # грані вивернутих частин
-COL_NM = "#ffd23f"        # non-manifold ребра
-COL_DEGEN = "#5ef08a"     # вироджені трикутники
-COL_SPOT = "#00e5ff"      # куди підлетіла камера
 COL_COP = "#ff17c4"       # центр тиску в результатах
 COL_ROTOR_AXIS = "#a855f7"  # вісь обертання вибраного гвинта
-COL_SELECTED = "#ff9500"    # the selected model / refinement box
-# A highlight layer follows the check box of its layer («Model», «Refinement»).
-LINKED_LAYERS = {"body": "selected", "box": "box_sel"}
-
-# Шари проблемної геометрії: ключ -> (підпис, колір, що з цим робити).
-# Підпис у смузі під вʼюпортом фарбується в колір самого шару — щоб не
-# гадати, що означає рожеве на моделі, і відразу бачити, чого саме в цій
-# моделі бракує.
-PROBLEM_LAYERS = {
-    "holes": ("Holes", COL_HOLE,
-              "Open edges. A hole larger than a cell becomes a channel "
-              "into the body. “Repair” closes it (meshfix method)."),
-    "flip": ("Flipped", COL_FLIP,
-             "Faces of parts whose normals point inward. They break the "
-             "“inside/outside” checks in snappy. “Repair” flips them "
-             "back."),
-    "nm": ("Non-manifold", COL_NM,
-           "Edges shared by more than two triangles — traces of parts "
-           "that cut into each other. Castellation tolerates this; "
-           "feature edges are fixed by includedAngle 170 or a Boolean "
-           "union in CAD."),
-    "degen": ("Degenerate", COL_DEGEN,
-              "Triangles with zero area. “Repair” removes them."),
-}
-
-_LAYER_STYLE = {
-    "holes": dict(color=COL_HOLE, line_width=6, render_lines_as_tubes=True),
-    "nm": dict(color=COL_NM, line_width=3),
-    "flip": dict(color=COL_FLIP, opacity=0.9, show_edges=False),
-    "degen": dict(color=COL_DEGEN, point_size=13,
-                  render_points_as_spheres=True),
-}
-
 
 def _drop_progress(box) -> None:
     """Прибрати вікно поступу НАЗАВЖДИ, а не лише сховати.
@@ -609,92 +600,24 @@ class PlotView(QtWidgets.QWidget):
 # 3D-вʼюпорт
 # ==========================================================================
 
-class Viewport(QtWidgets.QWidget):
-    # «До моделі» тут лише ПРОСЯТЬ. Камеру ставить вікно: вʼюпортів два
-    # (3D і результати), а команда одна — на обидва.
-    to_model_requested = QtCore.Signal()
-    # Хто малює «3D» (текст для рядка стану, причина вибору) — і коли
-    # віджет сам перейшов на запасний рівень під час роботи.
-    level_changed = QtCore.Signal(str, str)
+class Viewport(_vp.Viewport):
+    """The «3D» tab: the shared view of foamview.viewport (the model, its
+    problem layers, the ruler, the view buttons and the look of the model:
+    View > Visual Style, Ambient Occlusion, Cavity) with the layers of
+    OpenFOAM Studio: the domain, the refinement boxes, the point in the
+    flow, the flow direction, the rotor axis, the zone editor (T54)."""
+
+    EXTRA_CHECKS = (("domain", "Domain", True),
+                    ("box", "Refinement", True),
+                    ("point", "Point in Flow", True),
+                    ("flow", "Flow Direction", True))
+    # A highlight layer follows the check box of its layer («Model»,
+    # «Refinement»).
+    LINKED = {**_vp.Viewport.LINKED, "box": ("box_sel",)}
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        lay = QtWidgets.QVBoxLayout(self)
-        lay.setContentsMargins(0, 0, 0, 0)
-        self.plotter = self._make_plotter()
-        # Stretch 1: ALL the free height goes to the view. Without it, the
-        # free height went to the view AND to the controls row: the
-        # foamview widget has the "Preferred" policy (the VTK widget has
-        # "Expanding"), so the layout shared the space. The FlowLayout
-        # puts the controls at the top of its row, and the remainder below
-        # the controls was an empty grey area (T13, 2026-11-10).
-        lay.addWidget(self.plotter.interactor, 1)
-        self.plotter.set_background("#22262b", top="#3a4149")
-        self.plotter.add_axes(line_width=2)
-        self.actors: dict[str, object] = {}
-        self._body_bounds: tuple | None = None
-        self._label: dict[str, str] = {}
-
-        # Рядок, що ПЕРЕНОСИТЬСЯ: у звичайному рядку ці шістнадцять віджетів
-        # не давали вікну стати вужчим за ~1750 px (див. panels.FlowLayout).
-        bar_box = QtWidgets.QWidget()
-        policy = QtWidgets.QSizePolicy(QtWidgets.QSizePolicy.Preferred,
-                                       QtWidgets.QSizePolicy.Preferred)
-        policy.setHeightForWidth(True)
-        bar_box.setSizePolicy(policy)
-        bar = panels.FlowLayout(bar_box, spacing=6)
-        bar.setContentsMargins(6, 2, 6, 4)
-        self.chk = {}
-        for key, label, default in (
-            ("body", "Model", True),
-            ("holes", "Holes", True),
-            ("flip", "Flipped", True),
-            ("nm", "Non-manifold", False),
-            ("degen", "Degenerate", True),
-            ("domain", "Domain", True),
-            ("box", "Refinement", True),
-            ("point", "Point in Flow", True),
-            ("flow", "Flow Direction", True),
-            ("ruler", "Ruler", False),
-        ):
-            c = QtWidgets.QCheckBox(label)
-            c.setChecked(default)
-            if key == "ruler":
-                # Лінійку не ховаємо, а БУДУЄМО на вимогу: її побудова
-                # чіпає камеру (див. show_ruler), тож тримати її готовою
-                # про всяк випадок дорого.
-                c.toggled.connect(lambda v: self.show_ruler()
-                                  if v else self._drop("ruler"))
-            else:
-                c.toggled.connect(lambda v, k=key: self.set_visible(k, v))
-            bar.addWidget(c)
-            self.chk[key] = c
-            self._label[key] = label
-        for key in PROBLEM_LAYERS:
-            self.set_problem(key, 0, "")
-        for label, view in (("Iso", "iso"), ("X", "yz"), ("Y", "xz"), ("Z", "xy")):
-            b = QtWidgets.QPushButton(label)
-            b.setFixedWidth(38)
-            b.clicked.connect(lambda _=False, v=view: self.set_view(v))
-            bar.addWidget(b)
-        self.btn_spot = QtWidgets.QPushButton("Next Problem ▸")
-        self.btn_spot.setToolTip(
-            "Fly to the next hole, flipped part or degenerate triangle — "
-            "largest first")
-        self.btn_spot.setEnabled(False)
-        bar.addWidget(self.btn_spot)
-        # Колись тут було «Модель» — так само, як галочка зліва, що ховає
-        # тіло. Дві різні речі під одним словом в одній смузі.
-        self.btn_fit = QtWidgets.QPushButton("Fit to model")
-        self.btn_fit.setToolTip(
-            "Camera fits the model in ALL viewports: both here and in "
-            "the results. The side you look from stays the same. Ctrl+0")
-        self.btn_fit.clicked.connect(lambda: self.to_model_requested.emit())
-        bar.addWidget(self.btn_fit)
-        self.btn_fit_all = QtWidgets.QPushButton("All")
-        self.btn_fit_all.setToolTip("Fit the whole domain in the view")
-        self.btn_fit_all.clicked.connect(self.fit_all)
-        bar.addWidget(self.btn_fit_all)
+        bar = self.bar
         # EDIT ZONES (T54): drag a face of the domain or of a refinement
         # box. The window owns the editor (fs_zoneedit.ZoneEditor); here
         # are only its controls and its highlight.
@@ -731,7 +654,6 @@ class Viewport(QtWidgets.QWidget):
         self.lbl_zone = QtWidgets.QLabel("")
         self.lbl_zone.setStyleSheet("color:%s;" % COL_SELECTED)
         bar.addWidget(self.lbl_zone)
-        lay.addWidget(bar_box)
 
     def show_zone_face(self, quad, dragging: bool = False) -> None:
         """Highlight the face under the cursor or in a drag (T54). None:
@@ -752,160 +674,6 @@ class Viewport(QtWidgets.QWidget):
         self.actors["zone_face"] = [a, b]
         self.plotter.render()
 
-    def _make_plotter(self):
-        """Хто малює вкладку «3D» — ланцюжок fs_view3d.select_level():
-        foamview на GPU → foamview на програмному адаптері → VTK → foamview
-        на CPU. Вкладка ЗАВЖДИ показує картинку; повільніше — можна.
-
-        Решта класу однакова для всіх: fs_view3d.Plotter розуміє ті самі
-        виклики pyvista, що й QtInteractor. FS_3D=gpu|soft|vtk|cpu — примусово.
-        """
-        self.backend = "vtk"
-        self.backend_note = ""
-        self.level = None
-        try:
-            import fs_view3d
-            lv = fs_view3d.select_level()
-            if lv.level in ("gpu", "soft"):
-                # Кеш каже «цей адаптер малює» — перевірка в ЦЬОМУ процесі
-                # (драйвер могли оновити без зміни версії). Не так — кеш
-                # геть, VTK зараз, повний перебір — на наступному старті.
-                ok, note = fs_view3d.probe(lv)
-                if not ok:
-                    fs_view3d.forget_level()
-                    lv = fs_view3d.Level("vtk", note=f"{lv.text()}: {note}")
-            if lv.foamview:
-                pl = fs_view3d.Plotter(self, lv, on_level=self._level_changed)
-                self.backend = "foamview"
-                self._set_level(lv)
-                return pl
-            self._set_level(lv)
-        except Exception as exc:                          # noqa: BLE001
-            self.backend_note = str(exc)
-        return QtInteractor(self)
-
-    def _set_level(self, lv):
-        self.level = lv
-        self.backend_note = lv.note
-        self.level_changed.emit(lv.text(), lv.note_text())
-
-    def _level_changed(self, lv):
-        """Віджет сам перейшов на CPU (GPU відмовив під час роботи)."""
-        self._set_level(lv)
-
-    # --- керування акторами ---------------------------------------------
-
-    def _drop(self, key: str):
-        if key in self.actors:
-            # Шар може бути з КІЛЬКОХ акторів: лінійка це три лінійки по
-            # осях плюс підпис. Тому список — не виняток, а звичайний
-            # випадок, і обробляти його треба тут, а не в кожному місці.
-            item = self.actors[key]
-            for a in (item if isinstance(item, list) else [item]):
-                try:
-                    self.plotter.remove_actor(a, render=False)
-                except Exception:
-                    pass
-            del self.actors[key]
-
-    def set_visible(self, key: str, visible: bool):
-        if key in LINKED_LAYERS:
-            self.set_visible(LINKED_LAYERS[key], visible)
-        item = self.actors.get(key)
-        if item is None:
-            return
-        for a in (item if isinstance(item, list) else [item]):
-            try:
-                a.SetVisibility(visible)
-            except Exception:
-                pass
-        try:
-            self.plotter.render()
-        except Exception:
-            pass
-
-    def set_view(self, which: str):
-        p = self.plotter
-        {"iso": p.view_isometric, "xy": p.view_xy,
-         "xz": p.view_xz, "yz": p.view_yz}[which]()
-
-    def show_ruler(self, bounds=None):
-        # ВИМКНЕНУ ЛІНІЙКУ НЕ БУДУЄМО ВЗАГАЛІ.
-        #
-        # Перша версія будувала її на кожен показ тіла й одразу ховала.
-        # Виглядало дешево, а коштувало камери: `add_ruler` усередині
-        # кличе `add_actor`, той — `reset_camera`, і наближений вид
-        # відлітав від кожної зміни ролі чи налаштування деталі.
-        # Користувач це помітив, а я ні: я дивився на видимість шару, а
-        # не на те, що його побудова робить із камерою.
-        if not self.chk["ruler"].isChecked():
-            self._drop("ruler")
-            return
-        self._show_ruler_now(bounds)
-
-    def _show_ruler_now(self, bounds=None):
-        """Лінійки по трьох осях і габарит числами.
-
-        НАВІЩО ЧИСЛА, А НЕ ЛИШЕ ЛІНІЇ. Питання, заради якого лінійку й
-        просили, — «чи правильно прочиталися одиниці». На нього відповідає
-        не вигляд, а розмір: літак має бути близько метра, а не міліметра
-        й не кілометра. Тому підпис угорі показує габарит у міліметрах і
-        метрах одразу — щоб помилку в тисячу разів було видно з одного
-        погляду.
-
-        Підписи ЛАТИНКОЮ й цифрами: у VTK немає кириличного шрифта, і
-        українські літери вийшли б квадратиками.
-        """
-        self._drop("ruler")
-        b = tuple(bounds) if bounds else self._body_bounds
-        keep = (tuple(self.plotter.camera.position),
-                tuple(self.plotter.camera.focal_point),
-                float(self.plotter.camera.parallel_scale))
-        if not b or b[1] <= b[0]:
-            return
-        lx, ly, lz = b[1] - b[0], b[3] - b[2], b[5] - b[4]
-        # Лінійки ставимо ЗА тілом, а не крізь нього: інакше вони
-        # ховаються в моделі й полічити по них нічого не можна.
-        pad = 0.06 * max(lx, ly, lz, 1e-9)
-        actors = []
-        rulers = (
-            ((b[0], b[2] - pad, b[4] - pad), (b[1], b[2] - pad, b[4] - pad),
-             "X"),
-            ((b[1] + pad, b[2], b[4] - pad), (b[1] + pad, b[3], b[4] - pad),
-             "Y"),
-            ((b[1] + pad, b[2] - pad, b[4]), (b[1] + pad, b[2] - pad, b[5]),
-             "Z"),
-        )
-        for p1, p2, title in rulers:
-            try:
-                actors.append(self.plotter.add_ruler(
-                    p1, p2, title=tr(title), font_size_factor=0.5,
-                    label_format="%.3g", number_labels=5))
-            except Exception:
-                pass
-        txt = (f"{lx * 1000:.0f} x {ly * 1000:.0f} x {lz * 1000:.0f} mm"
-               f"   =   {lx:.3f} x {ly:.3f} x {lz:.3f} m")
-        try:
-            actors.append(self.plotter.add_text(
-                txt, position="upper_left", font_size=11,
-                color="#e8e8e8", name="ruler_text"))
-        except Exception:
-            pass
-        if not actors:
-            self.plotter.camera.position = keep[0]
-            self.plotter.camera.focal_point = keep[1]
-            self.plotter.camera.parallel_scale = keep[2]
-            return
-        self.actors["ruler"] = actors
-        self.set_visible("ruler", self.chk["ruler"].isChecked())
-        # ПОВЕРТАЄМО КАМЕРУ ТУДИ, ДЕ ВОНА БУЛА. `add_ruler` не приймає
-        # `reset_camera`, тож інакше її не вбережеш: вона скидається
-        # всередині, і побачити це можна лише по кадру.
-        self.plotter.camera.position = keep[0]
-        self.plotter.camera.focal_point = keep[1]
-        self.plotter.camera.parallel_scale = keep[2]
-        self.plotter.render()
-
     def show_ghosts(self, meshes) -> None:
         """Гвинти-диски — напівпрозорими, поверх тіла (Q20).
 
@@ -922,165 +690,6 @@ class Viewport(QtWidgets.QWidget):
                 smooth_shading=False, show_edges=False, name="ghosts",
                 reset_camera=False)
         self.plotter.render()
-
-    def show_body(self, mesh, reset=False):
-        """Показує тіло. Нормалі мають бути ВЖЕ пораховані.
-
-        `smooth_shading=True` тут стояти не може: pyvista на кожен показ
-        перераховує нормалі з `non_manifold_traversal=True`, і на збірці з
-        перетинних деталей вивертає кожну сьому грань — вони темніють, і
-        модель виглядає рваною, хоч у файлі все гаразд. Готуємо нормалі
-        самі (`geo.display_mesh`), а тут лише малюємо.
-        """
-        self._drop("body")
-        if mesh is None:
-            # Тіла нема — нема й куди підлітати. Без цього «До моделі» йшла
-            # б туди, де тіло стояло востаннє.
-            self._body_bounds = None
-            self.plotter.render()
-            return
-        if "Normals" not in mesh.point_data:
-            mesh = geo.display_mesh(mesh)
-        self.actors["body"] = self.plotter.add_mesh(
-            mesh, color=COL_BODY, smooth_shading=False, specular=0.3,
-            show_edges=False, name="body", reset_camera=False)
-        self.set_visible("body", self.chk["body"].isChecked())
-        self._body_bounds = tuple(mesh.bounds)
-        # Лінійка живе разом із тілом: габарит міняється від кожного
-        # повороту, зсуву й зміни одиниць, і стара лінійка біля нового
-        # тіла брехала б упевнено.
-        self.show_ruler()
-        if reset:
-            self.fit_body()
-        self.plotter.render()
-
-    @property
-    def has_model(self) -> bool:
-        """Чи є в сцені тіло, до якого можна підлетіти."""
-        return self._body_bounds is not None
-
-    def fit_body(self):
-        """Вписує в кадр МОДЕЛЬ, а не всю сцену.
-
-        Домен більший за тіло разів у пʼятнадцять, тому reset_camera() без
-        обмежень робить модель цяткою на пів екрана порожнечі — і поворот на
-        90° стає візуально непомітним.
-        """
-        if self._body_bounds is not None:
-            self.plotter.reset_camera(bounds=self._body_bounds)
-        else:
-            self.plotter.reset_camera()
-        # Інакше наступний add_mesh знову вважатиме камеру «невстановленою»
-        # і сам перескочить на межі всієї сцени.
-        self.plotter.renderer.camera_set = True
-        self.plotter.render()
-
-    def fit_all(self):
-        self.plotter.reset_camera()
-        self.plotter.render()
-
-    def look_at(self, point, radius: float, outward=None):
-        """Підлітає до точки, по змозі не міняючи напрямку погляду.
-
-        Напрямок лишаємо той самий свідомо: людина щойно дивилася на модель
-        під зрозумілим їй кутом, і раптова зміна ракурсу збиває з пантелику
-        сильніше, ніж допомагає. Але якщо з цього боку місце затулене самим
-        тілом, дивитися туди марно — тоді заходимо ззовні, з боку `outward`.
-        """
-        camera = self.plotter.camera
-        eye = np.array(camera.position, dtype=float)
-        focus = np.array(camera.focal_point, dtype=float)
-        direction = eye - focus
-        length = float(np.linalg.norm(direction))
-        if length < 1e-12:
-            direction = np.array([1.0, -1.0, 0.6])
-            length = float(np.linalg.norm(direction))
-        direction = direction / length
-        if outward is not None:
-            out = np.asarray(outward, dtype=float)
-            out_len = float(np.linalg.norm(out))
-            if out_len > 1e-12:
-                out = out / out_len
-                if float(np.dot(direction, out)) < 0.25:
-                    # Камера дивилася б крізь тіло: заходимо з вулиці,
-                    # трохи збоку — так видно і саме місце, і його оточення.
-                    direction = out * 0.8 + direction * 0.2
-                    direction = direction / float(np.linalg.norm(direction))
-        target = np.asarray(point, dtype=float)
-        away = max(radius * 6.0, 1e-4)
-        camera.focal_point = tuple(target)
-        camera.position = tuple(target + direction * away)
-        self.plotter.renderer.reset_camera_clipping_range()
-        self.plotter.renderer.camera_set = True
-        self.plotter.render()
-
-    def show_problem(self, key: str, data, count: int = 0):
-        """Шар проблемної геометрії: сама підсвітка плюс стан чекбокса.
-
-        Показати МІСЦЕ важливіше, ніж назвати кількість: «38 дірок» у таблиці
-        не каже, чи вони в хвостовому обтічнику, чи рівно там, де ви збираєтесь
-        рахувати відрив.
-        """
-        self._drop(key)
-        if data is not None and data.n_points:
-            actor = self.plotter.add_mesh(
-                data, name=key, reset_camera=False, **_LAYER_STYLE[key])
-            self.actors[key] = actor
-            # Підсвітка граней лежить рівно на поверхні тіла, тому без зсуву
-            # по глибині вони з тілом бʼються за пікселі й підсвітка блимає
-            # плямами або зникає зовсім.
-            try:
-                mapper = actor.GetMapper()
-                mapper.SetResolveCoincidentTopologyToPolygonOffset()
-                mapper.SetRelativeCoincidentTopologyPolygonOffsetParameters(
-                    -6, -6)
-                mapper.SetRelativeCoincidentTopologyLineOffsetParameters(-6, -6)
-            except AttributeError:
-                pass
-            self.set_visible(key, self.chk[key].isChecked())
-        self.set_problem(key, count)
-        self.plotter.render()
-
-    def set_problem(self, key: str, count: int, tip: str = ""):
-        """Підпис чекбокса: скільки цього в моделі й що з цим робити."""
-        chk = self.chk.get(key)
-        if chk is None:
-            return
-        label, colour, advice = PROBLEM_LAYERS[key]
-        if count:
-            chk.setEnabled(True)
-            chk.setText(tr("{label} {count}", label=label,
-                           count=fmt.count(count)))
-            chk.setStyleSheet(f"color:{colour}; font-weight:bold;")
-            chk.setToolTip(advice)
-        else:
-            chk.setEnabled(False)
-            chk.setText(label)
-            chk.setStyleSheet("color:#6b7278;")
-            chk.setToolTip(tr("{label}: this model does not have it", label=label))
-
-    def mark_spot(self, centre, radius: float):
-        """Ставить помітну кулю там, куди щойно підлетіли.
-
-        Саму дірку буває затулено обшивкою — тоді людина дивиться в
-        потрібне місце й не бачить нічого. Куля видно завжди, і з неї
-        зрозуміло, що камера не промахнулася.
-        """
-        self._drop("spot")
-        if centre is None:
-            self.plotter.render()
-            return
-        sphere = pv.Sphere(radius=max(radius, 1e-5) * 0.75, center=centre)
-        self.actors["spot"] = self.plotter.add_mesh(
-            sphere, color=COL_SPOT, opacity=0.35, name="spot",
-            reset_camera=False)
-        self.plotter.render()
-
-    def clear_problems(self):
-        self._drop("spot")
-        for key in PROBLEM_LAYERS:
-            self._drop(key)
-            self.set_problem(key, 0)
 
     def show_domain(self, cfg: fc.CaseCfg):
         self._drop("domain")
@@ -1126,23 +735,6 @@ class Viewport(QtWidgets.QWidget):
                 blk, style="wireframe", color=COL_SELECTED, line_width=4,
                 name="box_sel", reset_camera=False)
             self.set_visible("box_sel", self.chk["box"].isChecked())
-        self.plotter.render()
-
-    def show_selected(self, mesh) -> None:
-        """Highlight the selected model: an orange, half-transparent copy a
-        little outside its surface (along the normals). Outside, not on the
-        surface: two layers on the same triangles flicker (z-fighting).
-        None: no highlight."""
-        self._drop("selected")
-        if mesh is not None and mesh.n_points:
-            m = geo.display_mesh(mesh) if "Normals" not in mesh.point_data else mesh.copy()
-            normals = m.point_data.get("Normals")
-            if normals is not None:
-                m.points = m.points + normals * (0.002 * max(m.length, 1e-9))
-            self.actors["selected"] = self.plotter.add_mesh(
-                m, color=COL_SELECTED, opacity=0.6, smooth_shading=False,
-                show_edges=False, name="selected", reset_camera=False)
-            self.set_visible("selected", self.chk["body"].isChecked())
         self.plotter.render()
 
     def show_point(self, cfg: fc.CaseCfg):
@@ -1632,6 +1224,11 @@ class RunWorker(QtCore.QObject):
         if self.native_dir and self.sync_back:
             self.line.emit("")
             self.line.emit(tr(FETCH_MARK))
+            where = (f"{self.backend.host}:" if self.backend.kind == "ssh"
+                     else "WSL:")
+            self.line.emit(tr("from {src} to {dst}",
+                              src=where + be.shown_dir(self.native_dir),
+                              dst=self.case_dir))
             # The value: how the run ended ("ok" / "fail"), for the
             # notification «Run finished» (T44).
             self.event.emit("fetch", "ok" if ok else "fail")
@@ -1840,6 +1437,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._overlay: fv.Overlay | None = None
         self._wash: fv.WashScene | None = None
         self._wall: tuple = ()             # (ключ, тіло, планер, гвинти)
+        # The owner cells of the wall faces (fs_walltau): read once a mesh.
+        self._wall_owners = walltau.Owners()
         # ПРОЄКТ. `_project_path` — куди зберегли востаннє (туди ж іде
         # автозбереження перед прогоном), `_project_mark` — відбиток сцени
         # на той момент. Питати при виході «чи зберегти» можна лише
@@ -2176,6 +1775,13 @@ class MainWindow(QtWidgets.QMainWindow):
             "the results. The side you look from stays the same")
         self.act_to_model.triggered.connect(self.to_model)
         view_menu.addAction(self.act_to_model)
+        view_menu.addSeparator()
+        # The look of the model in «3D» (foamview.viewport.LookMenu, the
+        # same commands as in MeshFix Studio): Visual Style (Ctrl+4 ...
+        # Ctrl+9), Ambient Occlusion (Ctrl+Shift+A), Cavity (Ctrl+Shift+C).
+        # The settings keep them (fs_settings).
+        self.look_menu = _vp.LookMenu(view_menu, self.viewport,
+                                      _SettingsStore(), parent=self)
 
         queue_menu = bar.addMenu("Runs")
         act = QtGui.QAction("Runs…", self)
@@ -2232,6 +1838,12 @@ class MainWindow(QtWidgets.QMainWindow):
                          "results, comparison")
         act.triggered.connect(self.show_library)
         help_menu.addAction(act)
+        help_menu.addSeparator()
+        # «Check for Updates…» (fs_update.py, the same as in MeshFix
+        # Studio): what the badge in the corner does, from the menu. It says
+        # the answer; with a newer version it updates.
+        self.act_update = fs_update.add_menu_action(help_menu,
+                                                    self.update_badge)
 
         # Свій рядок стану: тексти в ньому не лягають один на один (T13b,
         # див. fs_statusbar). Мітки скорочують текст трикрапкою.
@@ -2272,6 +1884,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # шлях (програмний GPU, CPU), а не «програма гальмує».
         self.lbl_3d = sbar.StatusText("")
         self.statusBar().addPermanentWidget(self.lbl_3d)
+        # The shade per vertex (View > Ambient Occlusion, Cavity on VTK) is
+        # computed in a thread: a busy bar in that time.
+        self.shade_bar = _vp.shade_bar(self.viewport)
+        self.statusBar().addPermanentWidget(self.shade_bar)
         self.viewport.level_changed.connect(self._show_3d_level)
         lv = getattr(self.viewport, "level", None)
         if lv is not None:
@@ -2754,6 +2370,10 @@ class MainWindow(QtWidgets.QMainWindow):
             elif key == "view3d_backend":
                 self.statusBar().showMessage(
                     tr("The change takes effect after you restart the program."), 8000)
+            elif key == fs_paths.RUNS_KEY:
+                self.log.push(tr("The next runs go to the folder {dir} on the "
+                                 "server and in WSL.",
+                                 dir=fs_paths.runs_shown()))
         except RuntimeError:            # вікно вже знищене (тести)
             fset.unsubscribe(self._setting_changed)
 
@@ -7654,10 +7274,136 @@ class MainWindow(QtWidgets.QMainWindow):
         self.queue_watch.poll()
         return True
 
+    def _cases_roots(self) -> list:
+        """The local cases folders: the folder of the «Run» tab, then the
+        default folder."""
+        first = self.panel_run.ed_dir.text().strip() or str(DEFAULT_CASES)
+        return list(dict.fromkeys([first, str(DEFAULT_CASES)]))
+
+    def _fetch_folders(self, jobs: list, queue: str) -> list:
+        """Each job gets the local folder for its results (fs_runs.
+        local_case_for). The folder of a run that is not on this computer
+        (a moved folder, a run of another computer or of an agent): the case
+        folder that records the run, else the person selects the folder.
+        → the jobs to download (a job without a folder is not in the list)."""
+        roots = self._cases_roots()
+        out, ask = [], []
+        for j in jobs:
+            folder, how = fs_runs.local_case_for(j, roots, queue)
+            j = dict(j)
+            if how in ("here", "found"):
+                if how == "found":
+                    self.log.push(tr(
+                        "{name}: the run started from {old}, and this "
+                        "folder is not on this computer. The results go to "
+                        "the case folder {new}.", name=j.get("name", ""),
+                        old=j.get("case_dir") or "?", new=folder))
+                j["case_dir"] = folder
+                out.append(j)
+            else:
+                ask.append((j, folder, how))
+        if ask:
+            out += self._ask_fetch_folders(ask, roots[0], queue)
+        return out
+
+    def _ask_fetch_folders(self, ask: list, root: str, queue: str) -> list:
+        """The question for the runs whose case folder is not here: download
+        into the proposed folders, into a selected folder, or not."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Question)
+        box.setWindowTitle(tr("Download Results"))
+        if len(ask) == 1:
+            j, folder, how = ask[0]
+            host = j.get("via") or j.get("host") or queue
+            text = tr("The case folder of the run {name} is not on this "
+                      "computer:\n{old}\n\nDownload the results\nfrom "
+                      "{host}:{dir}\nto {new}?", name=j.get("name", ""),
+                      old=j.get("case_dir") or "?", host=host,
+                      dir=be.shown_dir(j.get("dir", "")), new=folder)
+            if how == "name":
+                text = text + "\n\n" + tr(
+                    "This folder has a case of the same name: the download "
+                    "replaces its results.")
+        else:
+            names = ", ".join(str(j.get("name", "")) for j, _f, _h in ask[:8])
+            text = tr("The case folders of {n} runs are not on this "
+                      "computer ({names}).\n\nDownload their results into "
+                      "folders in {root}?", n=len(ask), names=names,
+                      root=root)
+        box.setText(text)
+        # Wider than Qt makes it: the two folders are long paths.
+        grid = box.layout()
+        if isinstance(grid, QtWidgets.QGridLayout):
+            grid.addItem(QtWidgets.QSpacerItem(
+                560, 0, QtWidgets.QSizePolicy.Minimum,
+                QtWidgets.QSizePolicy.Expanding), grid.rowCount(), 0, 1,
+                grid.columnCount())
+        here = box.addButton(tr("Download Here"),
+                             QtWidgets.QMessageBox.AcceptRole)
+        pick = box.addButton(tr("Select Folder…"),
+                             QtWidgets.QMessageBox.ActionRole)
+        box.addButton(QtWidgets.QMessageBox.Cancel)
+        box.setDefaultButton(here)
+        box.exec()
+        hit = box.clickedButton()
+        if hit is pick:
+            chosen = QtWidgets.QFileDialog.getExistingDirectory(
+                self, tr("Folder for the results"), root)
+            if not chosen:
+                return []
+            base = Path(chosen)
+            targets = []
+            for j, folder, _how in ask:
+                name = Path(folder).name
+                one = len(ask) == 1 and (base.name == name
+                                         or (base / "system").is_dir())
+                targets.append((j, str(base if one else base / name)))
+        elif hit is here:
+            targets = [(j, folder) for j, folder, _how in ask]
+        else:
+            return []
+        out = []
+        for j, folder in targets:
+            try:
+                Path(folder).mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self, tr("Download Results"),
+                    tr("Cannot make the folder {folder}: {exc}",
+                       folder=folder, exc=exc))
+                continue
+            j["case_dir"] = folder
+            out.append(j)
+        return out
+
+    def _fetch_note(self, icon, text, open_case: str = "") -> None:
+        """A box after «Download Results» (not modal: the window stays
+        usable). With `open_case`: the buttons «Open» and «Close»."""
+        box = QtWidgets.QMessageBox(self)
+        box.setObjectName("FetchNote")
+        box.setIcon(icon)
+        box.setWindowTitle(tr("Download Results"))
+        box.setText(text)
+        if open_case:
+            yes = box.addButton(tr("Open"), QtWidgets.QMessageBox.AcceptRole)
+            box.addButton(tr("Close"), QtWidgets.QMessageBox.RejectRole)
+            box.buttonClicked.connect(
+                lambda b: b is yes and QtCore.QTimer.singleShot(
+                    0, lambda: self.open_saved(open_case)))
+        else:
+            box.addButton(QtWidgets.QMessageBox.Ok)
+        box.setWindowModality(QtCore.Qt.NonModal)
+        box.setAttribute(QtCore.Qt.WA_DeleteOnClose)
+        self._fetch_box = box
+        box.show()
+
     def queue_fetch(self, jobs: list) -> None:
         """Download the results of ended jobs; the neutral point for a
         series whose jobs are all here."""
         queue = fq.queue_host()
+        jobs = self._fetch_folders(jobs, queue)
+        if not jobs:
+            return
         try:
             # say: the progress window names the case and «N of M».
             # «Stop Download»: a download of 7 cases takes half an hour, and
@@ -7673,7 +7419,30 @@ class MainWindow(QtWidgets.QMainWindow):
         for j, why in bad:
             self.log.push(tr("Queue: {name} not downloaded — {why}",
                              name=j.get("name", ""), why=why))
+        for j in jobs:
+            if j.get("case_dir") in got:
+                host = j.get("via") or j.get("host") or queue
+                self.log.push(tr("Queue: {name} downloaded from {host}:{dir} "
+                                 "to {dst}.", name=j.get("name", ""),
+                                 host=host, dir=be.shown_dir(j.get("dir", "")),
+                                 dst=j["case_dir"]))
         self.log.push(tr("Queue: results of {n} jobs downloaded.", n=len(got)))
+        failed = [(j, why) for j, why in bad if not self._last_stopped]
+        if failed:
+            self._fetch_note(QtWidgets.QMessageBox.Warning, fs_i18n.join(
+                "\n", [tr("{name}: not downloaded — {why}",
+                          name=j.get("name", ""), why=why)
+                       for j, why in failed[:10]]))
+        if len(got) == 1 and not self._shows_case(got[0]):
+            self._fetch_note(
+                QtWidgets.QMessageBox.Question,
+                tr("The results are in {folder}.\n\nOpen this case now?",
+                   folder=got[0]), open_case=got[0])
+        elif got and not self._last_stopped:
+            self.statusBar().showMessage(
+                tr("Results of {n} runs downloaded: {folders}", n=len(got),
+                   folders=", ".join(got[:3]) + (" …" if len(got) > 3
+                                                 else "")), 20000)
         if self._last_stopped and len(got) < len(jobs):
             self.statusBar().showMessage(tr(
                 "Download stopped: {n} of {m} cases downloaded. The other "
@@ -8027,7 +7796,9 @@ class MainWindow(QtWidgets.QMainWindow):
         native_dir = None
         if backend.kind == "wsl" and self.panel_run.chk_native.isChecked():
             try:
-                self.log.push(tr("Copying the case to the native WSL file system…"))
+                self.log.push(tr("Copying the case {src} to WSL:{dst}…",
+                                 src=self.case_dir,
+                                 dst=be.remote_shown(self.cfg.name)))
                 native_dir = be.sync_to_wsl(backend, self.case_dir, self.cfg.name,
                                             own=same_folder)
                 self.log.push(f"→ {native_dir}")
@@ -8038,17 +7809,21 @@ class MainWindow(QtWidgets.QMainWindow):
             # Для сервера це не вибір, а обовʼязок: шляху Windows на тому
             # боці не існує, тож рахувати «на місці» там нема де.
             try:
-                self.log.push(tr("Uploading the case to {host}…", host=backend.host))
-                self._laptop("upload")
                 case_dir, name = self.case_dir, self.cfg.name
+                # Both ends: the person sees where the case goes from and to.
+                what = tr("Uploading the case {src} to {host}:{dst}…",
+                          src=case_dir, host=backend.host,
+                          dst=be.remote_shown(name))
+                self.log.push(what)
+                self._laptop("upload")
                 # Поза потоком вікна: інакше вікно завмирало на весь час
                 # вивантаження і індикатор «не вимикайте» навіть не
                 # встигав намалюватися.
                 native_dir = self._off_thread(
-                    tr("Uploading the case to {host}…", host=backend.host),
+                    what,
                     lambda: be.sync_to_ssh(backend, case_dir, name,
                                            own=same_folder))
-                self.log.push(f"→ {backend.host}:{native_dir}")
+                self.log.push(f"→ {backend.host}:{be.shown_dir(native_dir)}")
                 # The exact folder of this run on the server (T43).
                 try:
                     lib.set_server(case_dir, backend.host, native_dir)
@@ -9605,7 +9380,13 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         fs = fv.Freestream.from_flow(cfg.flow)
         rotors = [fv.Rotor.from_zone(z) for z in cfg.rotating]
-        body, loads, spin = self._wall_fields(t, parts, fs, rotors)
+        # A part without wallShearStress gets it from the volume
+        # (fs_walltau), but only when the view shows the friction: a layer,
+        # «Separation», «Face drag» or the field wallShearStress itself.
+        shown = self.cmb_field.currentText()
+        estimate = (bool(self.slice_bar.layers()) or shown in fv.BODY_FIELDS
+                    or shown == fv.WALL_TAU)
+        body, loads, spin = self._wall_fields(t, parts, fs, rotors, estimate)
         if body is None:
             body = found[0] if len(found) == 1 else found[0].merge(
                 found[1:], merge_points=False)
@@ -9688,6 +9469,8 @@ class MainWindow(QtWidgets.QMainWindow):
             notes.append(fv.loads_note(loads, fs, self._rcfg.flow.a_ref,
                                        spin))
             notes.append(fv.separation_note(loads))
+        if estimate:
+            notes += fv.friction_notes(loads)
         if self._cop is not None:
             sphere = pv.Sphere(radius=body.length * 0.02, center=self._cop)
             self.res_plotter.add_mesh(sphere, color=COL_COP, name="cop")
@@ -9735,20 +9518,35 @@ class MainWindow(QtWidgets.QMainWindow):
         self.lbl_coeffs.setText(fs_i18n.join(NEWLINE,
             keep + [self.LAYER_MARK + ln for ln in lines]))
 
-    def _wall_fields(self, t: float, parts: dict, fs, rotors):
+    def _wall_fields(self, t: float, parts: dict, fs, rotors,
+                     estimate: bool = False):
         """(тіло, планер, гвинти): тиск і тертя по гранях, раз на момент.
-        Не вийшло — (None, None, None), і тіло зшивається як раніше."""
+        Не вийшло — (None, None, None), і тіло зшивається як раніше.
+
+        `estimate`: a part without wallShearStress gets it from the velocity
+        next to the wall (fs_walltau). That reads the volume, so only when
+        something shows the friction: a layer, «Separation», «Face drag»
+        or the wallShearStress field (2026-12-08)."""
         # Потік і гвинти — теж у ключі: густина множить і тиск, і тертя, а
         # гвинти вирішують, що піде в «планер».
-        key = (os.path.normcase(str(self.case_dir)), t, fs, tuple(rotors))
+        key = (os.path.normcase(str(self.case_dir)), t, fs, tuple(rotors),
+               estimate)
         if self._wall and self._wall[0] == key:
             return self._wall[1:]
         got = (None, None, None)
+        near = (walltau.Source(self.results, t, self._wall_owners)
+                if estimate and self.results is not None else None)
+        if near is not None:
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
         try:
             got = fv.part_loads({n: m for n, m in parts.items()
-                                 if m is not None}, fs, rotors)
+                                 if m is not None}, fs, rotors,
+                                near_wall=near)
         except Exception:
             pass
+        finally:
+            if near is not None:
+                QtWidgets.QApplication.restoreOverrideCursor()
         self._wall = (key,) + tuple(got)
         return got
 
@@ -10368,7 +10166,9 @@ class MainWindow(QtWidgets.QMainWindow):
                  for b in self._rcfg.body_patches}
         parts = {n: m for n, m in parts.items() if m is not None}
         view = fv.CaseView(self.results.internal(t), parts,
-                           fv.Freestream.from_flow(self._rcfg.flow), "")
+                           fv.Freestream.from_flow(self._rcfg.flow), "",
+                           near_wall=walltau.Source(self.results, t,
+                                                    self._wall_owners))
         rotors = [fv.Rotor.from_zone(z) for z in self._rcfg.rotating]
         if report == "wash":
             fv.wash_report(view, rotors, name=self.cfg.name, path=path)

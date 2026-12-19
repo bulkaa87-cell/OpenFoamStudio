@@ -17,6 +17,12 @@ A click on that badge:
 Only the installed program on Windows updates itself. A copy from source
 (and macOS and Linux) opens the release page.
 
+The menu command Help > «Check for Updates…» (add_menu_action) does the
+same for the people who look in the menu: it looks for a newer version at
+once and tells the answer in a box (a newer version: «Update now?»). When
+a newer version is known, its text is «Update to X…» and it starts the
+update as a click on the badge.
+
 The same file is in OpenFOAM Studio (fs_update.py) and in MeshFix Studio
 (app/meshfix_studio/update.py): change both the same way. The import of tr
 takes fs_i18n in OpenFOAM Studio and meshfix.i18n in MeshFix Studio.
@@ -235,6 +241,11 @@ class UpdateBadge(QtWidgets.QToolButton):
         self._sig.dl_failed.connect(self._dl_failed)
         self._cancel = threading.Event()
         self._box = None
+        # The person asked (check_now): tell the answer of the check.
+        self._ask = False
+        # Help > «Check for Updates…» (add_menu_action); its text follows
+        # the state.
+        self.action: QtGui.QAction | None = None
         self.setObjectName("updateBadge")
         self.setAutoRaise(True)
         self.setCursor(QtCore.Qt.PointingHandCursor)
@@ -299,6 +310,18 @@ class UpdateBadge(QtWidgets.QToolButton):
             # The menu bar sizes its corner widget only when it is set.
             bar.setCornerWidget(self, QtCore.Qt.TopRightCorner)
             self.show()
+        self._sync_action()
+
+    def _sync_action(self) -> None:
+        """The text of the menu command: «Update to X…» when a newer
+        version is known, else «Check for Updates…»."""
+        act = self.action
+        if act is None:
+            return
+        if self.state == "new" and self.release is not None:
+            act.setText(tr("Update to {new}…", new=self.release.version))
+        else:
+            act.setText(tr("Check for Updates…"))
 
     def _menu(self, pos) -> None:
         menu = QtWidgets.QMenu(self)
@@ -340,11 +363,74 @@ class UpdateBadge(QtWidgets.QToolButton):
         self.state = ("new" if newer(rel.version, self.local_version())
                       else "latest")
         self._show()
+        if self._ask:
+            self._tell()
 
     def _failed(self, err: str) -> None:
         self.error = err
         self.state = "failed"
         self._show()
+        if self._ask:
+            self._tell()
+
+    # ------------------------------------------------- the menu command
+    @QtCore.Slot()
+    def check_now(self) -> None:
+        """Help > «Check for Updates…»: look for a newer version now and
+        tell the answer. When a newer version is known («Update to X…»):
+        the same as a click on the badge."""
+        if self.state == "new" and self.release is not None:
+            self._clicked()
+            return
+        self._ask = True
+        if self.state != "checking":
+            self.check()
+
+    def _tell(self) -> None:
+        """The answer of check_now, in a box: the person asked for it."""
+        self._ask = False
+        app, v = self.app_name, self.local_version()
+        if self.state == "new" and self.release is not None:
+            new = self.release.version
+            if self.frozen and sys.platform == "win32":
+                text = tr("{app} {new} is available (you have {v}). Update "
+                          "now? The program downloads the installer, closes, "
+                          "installs the new version and starts again.",
+                          app=app, new=new, v=v)
+                yes = tr("Update")
+            else:
+                text = tr("{app} {new} is available (you have {v}). Open the "
+                          "release page? This copy does not update itself.",
+                          app=app, new=new, v=v)
+                yes = tr("Open the Page")
+            if self._answer("question", text, yes):
+                self._clicked()
+        elif self.state == "latest":
+            self._answer("information",
+                         tr("{app} {v} is the latest version.", app=app, v=v))
+        elif self.state == "failed":
+            self._answer("warning", tr("Could not look for a newer version: "
+                                       "{err}", err=self.error))
+
+    def _answer(self, kind: str, text, yes=None) -> bool:
+        """A box with the answer of check_now. kind: «question» (the
+        buttons `yes` and «Later»; True for `yes`), «information» or
+        «warning» (OK). A test replaces this method."""
+        box = QtWidgets.QMessageBox(self.window_)
+        box.setWindowTitle(self.app_name)
+        box.setText(str(text))
+        if kind == "question":
+            box.setIcon(QtWidgets.QMessageBox.Question)
+            ok = box.addButton(str(yes), QtWidgets.QMessageBox.AcceptRole)
+            box.addButton(str(tr("Later")), QtWidgets.QMessageBox.RejectRole)
+            box.setDefaultButton(ok)
+            box.exec()
+            return box.clickedButton() is ok
+        box.setIcon(QtWidgets.QMessageBox.Warning if kind == "warning"
+                    else QtWidgets.QMessageBox.Information)
+        box.setStandardButtons(QtWidgets.QMessageBox.Ok)
+        box.exec()
+        return False
 
     def open_page(self) -> None:
         page = (self.release.page if self.release and self.release.page
@@ -496,3 +582,20 @@ def add_badge(window, **kw) -> UpdateBadge:
     window.menuBar().setCornerWidget(badge, QtCore.Qt.TopRightCorner)
     badge.check_at_start()
     return badge
+
+
+def add_menu_action(menu: QtWidgets.QMenu, badge: UpdateBadge,
+                    before: QtGui.QAction | None = None) -> QtGui.QAction:
+    """Add «Check for Updates…» to `menu` (Help), before the action
+    `before` or at the end. It works with `badge` (check_now)."""
+    act = QtGui.QAction("Check for Updates…", menu)
+    # Not into the application menu of macOS: it stays in Help.
+    act.setMenuRole(QtGui.QAction.NoRole)
+    act.triggered.connect(badge.check_now)
+    if before is not None:
+        menu.insertAction(before, act)
+    else:
+        menu.addAction(act)
+    badge.action = act
+    badge._sync_action()
+    return act

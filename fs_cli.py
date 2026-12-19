@@ -277,8 +277,8 @@ def cmd_fetch(args, out) -> dict:
     res = {"ok": True, "case": str(case), "host": host, "dir": remote}
     if not fst.local_cells(str(case)) or not (args.from_t is not None
                                               or args.to_t is not None):
-        say(tr("Downloading the results of {dir} from {host}…", dir=remote,
-               host=host))
+        say(tr("Downloading the results from {host}:{dir} to {dst}…",
+               host=host, dir=be.shown_dir(remote), dst=case))
         be.sync_from_ssh(backend, remote, str(case))
         res["base"] = True
     if args.from_t is not None or args.to_t is not None or args.all:

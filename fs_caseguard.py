@@ -6,8 +6,9 @@ Two parts, both without Qt:
   server (``sync_to_ssh``) or in WSL (``sync_to_wsl``), the same shell
   command first runs ``ofs_guard``. The guard refuses when:
 
-  - the path is not one folder directly in ``~/openfoam-studio`` (empty
-    name, ``/``, ``~``, a symbolic link, a path outside the root);
+  - the path is not one folder directly in a run root: ``~/openfoam-studio``
+    or the runs folder of the settings (fs_paths.run_roots) (empty name,
+    ``/``, ``~``, a symbolic link, a path outside the roots);
   - a run uses the folder: the head script of the session
     (``studio/pid``, ``studio/run.sh``) is alive, a process has its working
     folder there, or a docker/podman container of the program or of
@@ -63,16 +64,24 @@ def check_name(name: str) -> str:
 # The guard, as a bash function. "{{" in the docker template is literal: the
 # text is not formatted. Paths in the variables are always in double quotes.
 _GUARD_FN = r'''ofs_guard() {
-  local D="$1" own="$2" RR R S p st q c e id x n res i
+  local D="$1" own="$2" RR R S p st q c e id x n res i r ok seen
+  shift 2
   [ -n "$D" ] || { echo "bad empty"; return; }
   [ -L "$D" ] && { echo "bad link"; return; }
   [ -e "$D" ] || { echo "free new"; return; }
   [ -d "$D" ] || { echo "bad notdir"; return; }
-  RR=$(readlink -f -- "$HOME/openfoam-studio") || { echo "bad root"; return; }
   R=$(readlink -f -- "$D") || { echo "bad path"; return; }
-  case "$RR" in ""|/) echo "bad root"; return;; esac
-  case "$R" in ""|/|"$HOME"|"$RR") echo "bad path"; return;; esac
-  [ "$(dirname -- "$R")" = "$RR" ] || { echo "bad outside"; return; }
+  case "$R" in ""|/|"$HOME") echo "bad path"; return;; esac
+  ok=""; seen=""
+  for r in "$@"; do
+    RR=$(readlink -f -- "$r") || continue
+    case "$RR" in ""|/|"$HOME") continue;; esac
+    seen=1
+    [ "$R" = "$RR" ] && { echo "bad path"; return; }
+    [ "$(dirname -- "$R")" = "$RR" ] && ok=1
+  done
+  [ -n "$seen" ] || { echo "bad root"; return; }
+  [ -n "$ok" ] || { echo "bad outside"; return; }
   S="$R/studio"
   p=$(head -c 20 "$S/pid" 2>/dev/null | tr -cd 0-9)
   st=$(head -c 20 "$S/status" 2>/dev/null)
@@ -120,7 +129,8 @@ _GUARD_FN = r'''ofs_guard() {
 
 
 def guard_function() -> str:
-    """The bash text that defines ``ofs_guard <folder> <own 0|1>``.
+    """The bash text that defines ``ofs_guard <folder> <own 0|1> <root>…``
+    (the folder must be directly in one of the roots).
 
     It prints one line: ``free …``, ``busy run|proc|container <id>``,
     ``results`` or ``bad <why>``.
@@ -149,8 +159,9 @@ def guarded(folder: str, then: str, own: bool = False) -> str:
     GUARD_EXIT. `folder` is a bash word in double quotes (``$HOME`` is
     expanded by the shell).
     """
+    roots = " ".join(f'"{r}"' for r in fs_paths.run_roots())
     return (guard_function()
-            + f'v=$(ofs_guard "{folder}" {1 if own else 0}); '
+            + f'v=$(ofs_guard "{folder}" {1 if own else 0} {roots}); '
             + 'case "$v" in free*) ;; *) '
             + f'echo "{GUARD_MARK}$v" >&2; exit {GUARD_EXIT};; esac; '
             + then)

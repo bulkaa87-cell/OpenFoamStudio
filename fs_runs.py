@@ -20,6 +20,7 @@ fs_caseguard (T43): never a live run, never a path outside
 
 from __future__ import annotations
 
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -240,14 +241,22 @@ def scan(hosts, discover=None, timeout: float = 60.0) -> "dict[str, list | None]
         return {h: got.get(h) for h in hosts}
 
 
+# A server folder that can go into a bash word in double quotes.
+_SAFE_DIR = re.compile(r"(\$HOME|/[\w][\w.-]*)(/[\w][\w.-]*)+", re.UNICODE)
+
+
 def remove_command(remote_dir: str, own: bool = False) -> str:
     """bash: delete one run folder through the guard of fs_caseguard.
 
-    The guard refuses a live run, a path that is not one folder in
-    ~/openfoam-studio, and (`own` False) results that were not downloaded.
+    The guard refuses a live run, a path that is not one folder in a run
+    root (~/openfoam-studio or the runs folder of the settings), and (`own`
+    False) results that were not downloaded.
     """
-    name = guard.check_name(Path(str(remote_dir).rstrip("/")).name)
-    folder = be.remote_dir_for(name)
+    d = str(remote_dir).rstrip("/")
+    name = guard.check_name(Path(d).name)
+    # The folder where the run is, not the folder of its name in the runs
+    # folder of now: after a change of the setting that is another run.
+    folder = d if _SAFE_DIR.fullmatch(d) else be.remote_dir_for(name)
     return guard.guarded(folder, f'rm -rf -- "{folder}" && echo removed',
                          own=own)
 
@@ -262,12 +271,69 @@ def remove_run(host: str, remote_dir: str, own: bool = False,
     name = Path(str(remote_dir).rstrip("/")).name
     got = guard.parse_guard(out) if rc == guard.GUARD_EXIT else None
     if got:
-        raise guard.CaseBusy(got[0], got[1], be.remote_shown(name),
-                             host)
+        raise guard.CaseBusy(got[0], got[1],
+                             be.shown_dir(str(remote_dir).rstrip("/")), host)
     if rc != 0 or "removed" not in out:
         raise RuntimeError(tr("cannot delete {name} on {host}: {why}",
                               name=name, host=host,
                               why=out.strip()[-200:] or tr("code {rc}", rc=rc)))
+
+
+def _records(folder: Path, host: str, name: str, queue: str = "") -> bool:
+    """The manifest of a local case folder records a run in the server folder
+    `name` (its last part) on `host`: the upload (studio.json «server») or
+    a downloaded run («runs» → «server»)."""
+    import fs_library as lib
+    data = lib.read_manifest(folder) or {}
+    rows = [data.get("server")] + [r.get("server") for r in
+                                   data.get("runs") or []
+                                   if isinstance(r, dict)]
+    for got in rows:
+        if not isinstance(got, dict) or not got.get("dir"):
+            continue
+        if Path(str(got["dir"]).rstrip("/")).name != name:
+            continue
+        other = str(got.get("host", "") or queue)
+        if not other or not host or fq.same_host(other, host):
+            return True
+    return False
+
+
+def local_case_for(job: dict, roots: list, queue: str = "") -> "tuple[str, str]":
+    """Where the results of `job` go on this computer: (folder, how).
+
+    `job`: a row of the «Runs» window as a job (Row.as_job). `roots`: the
+    local cases folders, the first one for a new folder. `how`:
+
+    - "here": the case folder of the run is on this computer.
+    - "found": the folder of the run is not here (a moved folder, a run
+      from another computer or from an agent), but a case folder in a root
+      records this run in its studio.json.
+    - "name": no record, but a case folder of the same name is in a root.
+      The person must agree: the download replaces its results.
+    - "new": nothing; the folder roots[0]/<name> (not made yet).
+    """
+    d = str(job.get("case_dir", "") or "")
+    if d and Path(d).is_dir():
+        return d, "here"
+    remote = Path(str(job.get("dir", "")).rstrip("/")).name
+    host = str(job.get("via") or job.get("host") or queue or "")
+    names = [n for n in dict.fromkeys(
+        [remote, Path(d.replace("\\", "/")).name if d else "",
+         str(job.get("name", ""))]) if n]
+    same = ""
+    for root in roots:
+        for n in names:
+            cand = Path(root) / n
+            if not (cand / "system").is_dir():
+                continue
+            if remote and _records(cand, host, remote, queue):
+                return str(cand), "found"
+            same = same or str(cand)
+    if same:
+        return same, "name"
+    first = Path(roots[0]) if roots else Path.cwd()
+    return str(first / (remote or (names[0] if names else "run"))), "new"
 
 
 @dataclass

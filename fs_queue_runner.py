@@ -67,7 +67,7 @@ import sys
 import time
 import traceback
 
-VERSION = 2
+VERSION = 3
 QUEUE_ENV = "OFS_QUEUE_DIR"
 DEFAULT_DIR = "~/openfoam-studio/.queue"
 UNIT = "ofs-queue"
@@ -89,7 +89,13 @@ FOAM_NAMES = ("simpleFoam", "rhoSimpleFoam", "pimpleFoam", "rhoPimpleFoam",
               "snappyHexMesh", "potentialFoam", "blockMesh", "checkMesh",
               "topoSet", "refineHexMesh", "foamdist")
 
-_DIR_RE = re.compile(r"^(\$HOME|/[\w./-]+)/openfoam-studio/[\w][\w.-]*$")
+# The folder of a job: one folder in ~/openfoam-studio or in the runs folder
+# of the program (fs_paths.parse_runs_dir: «$HOME/…» or a full path, each
+# part a safe name; _dir_ok refuses the system folders).
+_DIR_RE = re.compile(r"^(\$HOME|/[\w][\w.-]*)(/[\w][\w.-]*)+$")
+_SYSTEM_DIRS = {"bin", "boot", "dev", "etc", "lib", "lib32", "lib64",
+                "libx32", "proc", "root", "run", "sbin", "sys", "usr", "var",
+                "snap"}
 _HOST_RE = re.compile(r"^([\w.-]+@)?[\w.-]*$")
 _KEY_RE = re.compile(r"^[~\w./-]*$")
 _SCRIPT_RE = re.compile(r"^q_[\w-]+\.sh$")
@@ -695,11 +701,23 @@ def _tail(text: str, n: int = 300) -> str:
 # Requests
 # --------------------------------------------------------------------------
 
+def _dir_ok(d: str) -> bool:
+    """A job folder that the queue accepts (see _DIR_RE)."""
+    if not _DIR_RE.match(d):
+        return False
+    parts = d.split("/")
+    if parts[0] == "$HOME":
+        return len(parts) >= 3
+    # "/a/b/c" -> ["", "a", "b", "c"]
+    return (len(parts) >= 4 and parts[1] not in _SYSTEM_DIRS
+            and not (parts[1] == "home" and len(parts) < 5))
+
+
 def _clean_job(raw: dict, index: int, ids: list, known: set) -> dict:
     if not isinstance(raw, dict):
         raise QueueError("job %d: not an object" % index)
     d = str(raw.get("dir", ""))
-    if not _DIR_RE.match(d):
+    if not _dir_ok(d):
         raise QueueError("job %d: bad dir" % index)
     script = str(raw.get("script", ""))
     if not _SCRIPT_RE.match(script):

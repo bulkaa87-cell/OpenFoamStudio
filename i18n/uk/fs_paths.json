@@ -1,0 +1,6 @@
+{
+ "Give a folder in your home folder, for example ~/cfd-runs: the program deletes and replaces run folders in this folder.": "Вкажіть теку у вашій домашній теці, наприклад ~/cfd-runs: у цій теці програма видаляє й замінює теки прогонів.",
+ "Start the folder with ~/ (your home folder on the server) or with / (a full path).": "Почніть шлях з ~/ (ваша домашня тека на сервері) або з / (повний шлях).",
+ "“{folder}” cannot hold the runs: the program deletes and replaces run folders in this folder. Give a folder for the runs only, for example /data/cfd-runs.": "«{folder}» не годиться для прогонів: у цій теці програма видаляє й замінює теки прогонів. Вкажіть теку лише для прогонів, наприклад /data/cfd-runs.",
+ "“{part}” is not a valid folder name. Use letters, digits, «_», «.» and «-»; no spaces.": "«{part}» — неприпустима назва теки. Використовуйте літери, цифри, «_», «.» і «-», без пробілів."
+}

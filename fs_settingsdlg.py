@@ -18,6 +18,7 @@ import threading
 
 from PySide6 import QtCore, QtWidgets
 
+import fs_paths
 import fs_settings as fset
 import fs_i18n
 from fs_i18n import tr
@@ -192,6 +193,19 @@ class SettingsDialog(QtWidgets.QDialog):
         self.btn_wizard.clicked.connect(self.server_wizard)
         row.addWidget(self.btn_wizard)
         f.addRow(tr("Server (SSH)"), row)
+        self.ed_runs = QtWidgets.QLineEdit()
+        self.ed_runs.setPlaceholderText(fs_paths.REMOTE_SHOWN)
+        self.ed_runs.setToolTip(tr("For example ~/cfd-runs or "
+                                   "/data/cfd-runs"))
+        f.addRow(tr("Runs folder"), self.ed_runs)
+        f.addRow("", self._hint(tr(
+            "Each run goes into its own folder in this folder, on the "
+            "server and in WSL. An empty field: {default}. Use a folder "
+            "for the runs only: the program deletes and replaces run "
+            "folders in it. The queue, the saved meshes and foamdist stay "
+            "in {default}. The change applies to the next runs. «Runs» "
+            "shows the runs of this folder and of {default}.",
+            default=fs_paths.REMOTE_SHOWN)))
         self.chk_check = QtWidgets.QCheckBox(tr("Find the machines at start"))
         f.addRow(self.chk_check)
         f.addRow("", self._hint(tr("When off, the program does not look "
@@ -322,6 +336,7 @@ class SettingsDialog(QtWidgets.QDialog):
         self.ed_cases.setText(v["cases_dir"])
         self.ed_projects.setText(v["projects_dir"])
         self.ed_ssh.setText(v["ssh_host"])
+        self.ed_runs.setText(v["server_runs_dir"])
         self.chk_check.setChecked(bool(v["check_machines_on_start"]))
         self.chk_notify.setChecked(bool(v["notify"]))
         self.chk_reconnect.setChecked(bool(v["auto_reconnect"]))
@@ -340,6 +355,7 @@ class SettingsDialog(QtWidgets.QDialog):
             "cases_dir": self.ed_cases.text().strip(),
             "projects_dir": self.ed_projects.text().strip(),
             "ssh_host": self.ed_ssh.text().strip(),
+            "server_runs_dir": self.ed_runs.text().strip(),
             "check_machines_on_start": self.chk_check.isChecked(),
             "notify": self.chk_notify.isChecked(),
             "auto_reconnect": self.chk_reconnect.isChecked(),
@@ -354,11 +370,30 @@ class SettingsDialog(QtWidgets.QDialog):
     def restore_defaults(self) -> None:
         self.load({**fset.all_values(), **{k: fset.DEFAULTS[k] for k in self.values()}})
 
+    def check(self) -> bool:
+        """The form can be stored. A bad runs folder: a message, the field
+        gets the focus, and nothing is stored."""
+        try:
+            good = fs_paths.parse_runs_dir(self.ed_runs.text())
+        except ValueError as exc:
+            self.list.setCurrentRow(self.SECTIONS.index("Machines"))
+            self.ed_runs.setFocus()
+            QtWidgets.QMessageBox.warning(
+                self, tr("Folder for the runs on the server"), str(exc))
+            return False
+        self.ed_runs.setText(good)
+        return True
+
     def apply(self) -> dict:
-        """Store the form. Returns the changed keys."""
+        """Store the form. Returns the changed keys ({} when the form has
+        an error: then nothing is stored)."""
+        if not self.check():
+            return {}
         return fset.update(self.values())
 
     def accept(self) -> None:
+        if not self.check():
+            return
         self.apply()
         super().accept()
 

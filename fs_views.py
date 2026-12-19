@@ -1449,6 +1449,8 @@ class CaseView:
     bodies: dict
     fs: Freestream
     label: str = ""
+    # wallShearStress for a part without it (part_loads, fs_walltau.Source).
+    near_wall: object = None
 
 
 def shared_limits(views: list[CaseView], spec: FieldSpec, axis: int = 1):
@@ -2325,6 +2327,11 @@ class SurfaceLoads:
     separated: float             # м², де пристінкова течія йде назад
     judged: float                # м², де про це взагалі можна судити
     has_friction: bool
+    # Parts whose wallShearStress the program computed from the velocity
+    # next to the wall (fs_walltau), and parts without any friction: the
+    # case has no wallShearStress there, and there was no way to compute it.
+    estimated: tuple = ()
+    missing: tuple = ()
 
     def cd(self, q: float, a_ref: float) -> float:
         return self.drag / (q * a_ref) if q > 0 and a_ref > 0 else float("nan")
@@ -2400,10 +2407,73 @@ def sum_loads(items: list) -> SurfaceLoads | None:
         area=sum(x.area for x in items),
         separated=sum(x.separated for x in items),
         judged=sum(x.judged for x in items),
-        has_friction=all(x.has_friction for x in items))
+        # Friction on SOME parts is friction: the parts without it are in
+        # `missing`, and the notes name them.
+        has_friction=any(x.has_friction for x in items),
+        estimated=tuple(n for x in items for n in x.estimated),
+        missing=tuple(n for x in items for n in x.missing))
 
 
-def part_loads(bodies: dict, fs: Freestream, rotors=()):
+def tau_missing(mesh) -> bool:
+    """The part has no wallShearStress, or only zeros: the function of the
+    run did not compute it there. Cases of a script wrote it only for the
+    wing, and the other parts had `uniform (0 0 0)` (2026-12-08). A wall in
+    a flow never has zero friction on all its faces."""
+    if WALL_TAU not in mesh.cell_data:
+        return True
+    tau = np.asarray(mesh.cell_data[WALL_TAU])
+    return tau.size == 0 or not np.any(tau)
+
+
+def _cell_to_point(mesh, values: np.ndarray) -> np.ndarray:
+    """Point values: the mean of the faces around each point."""
+    tmp = pv.PolyData(mesh.points, mesh.faces)
+    tmp.cell_data["v"] = values
+    return np.asarray(tmp.cell_data_to_point_data().point_data["v"])
+
+
+def _align_for_merge(meshes: list) -> None:
+    """The merge (vtkAppendFilter) keeps only the arrays that ALL parts
+    have, with the same type on all parts (pyvista 0.49).
+
+    1. A part without friction gets zeros in the arrays of the walls, as a
+       case without the function writes them: no friction, SEP 0 = «not
+       judged», and no lines start there. `missing` and the notes tell that
+       it is no data, not zero friction. Without them, one such part
+       removed the friction of all parts.
+    2. One type for each array: the readers give float32, the estimate of
+       fs_walltau float64. A float32 tau on the wing and a float64 tau on
+       the other parts removed wallShearStress from the body (2026-12-08).
+    """
+    for store, key in (("cell", WALL_TAU), ("point", WALL_TAU),
+                       ("cell", SEP), ("point", NEAR)):
+        have = [m for m in meshes if key in getattr(m, store + "_data")]
+        if not have or len(have) == len(meshes):
+            continue
+        ref = np.asarray(getattr(have[0], store + "_data")[key])
+        for m in meshes:
+            data = getattr(m, store + "_data")
+            if key not in data:
+                n = m.n_cells if store == "cell" else m.n_points
+                data[key] = np.zeros((n,) + ref.shape[1:], dtype=ref.dtype)
+    for store in ("cell", "point"):
+        datas = [getattr(m, store + "_data") for m in meshes]
+        common = set(datas[0].keys()).intersection(*(d.keys() for d in datas[1:]))
+        for key in common:
+            arrays = [np.asarray(d[key]) for d in datas]
+            kinds = {a.dtype for a in arrays}
+            if len(kinds) < 2:
+                continue
+            try:
+                kind = np.result_type(*kinds)
+            except TypeError:
+                continue
+            for d, a in zip(datas, arrays):
+                if a.dtype != kind:
+                    d[key] = a.astype(kind)
+
+
+def part_loads(bodies: dict, fs: Freestream, rotors=(), near_wall=None):
     """(тіло з полями стінки, планер, гвинти).
 
     Гвинти — окремо, бо їхня «сила вздовж потоку» — це тяга. У сумі з
@@ -2411,19 +2481,42 @@ def part_loads(bodies: dict, fs: Freestream, rotors=()):
     відповідь на інше питання, ніж «звідки опір». І шкала: лопаті дають до
     ±400 Па, і в шкалі «за всіма гранями» планер ставав рівно-чорним.
     Кожна частина рахується окремо — нормалі теж перевіряються окремо, бо в
-    кожної своя «середина»."""
+    кожної своя «середина».
+
+    `near_wall(name, mesh)` gives wallShearStress for a part without it
+    (fs_walltau.Source): tau from the velocity next to the wall. Only for
+    an incompressible flow (kinematic tau)."""
     meshes, frame, spin = [], [], []
     for name, m in (bodies or {}).items():
         if m is None or not m.n_points:
             continue
         m = m.copy()
+        how = ""
+        if tau_missing(m):
+            tau = None
+            if near_wall is not None and not fs.compressible:
+                tau = near_wall(name, m)
+            if tau is not None and np.any(tau):
+                m.cell_data[WALL_TAU] = tau
+                m.point_data[WALL_TAU] = _cell_to_point(m, tau)
+                how = "estimated"
+            else:
+                # Zeros are not friction: without them the part counts no
+                # friction and judges no separation (has_friction False).
+                for data in (m.cell_data, m.point_data):
+                    if WALL_TAU in data:
+                        del data[WALL_TAU]
+                how = "missing"
         got = add_wall_fields(m, fs)
+        if got is not None and how:
+            setattr(got, how, (name,))
         rotor = _is_rotor(name, m, rotors)
         (spin if rotor else frame).append(got)
         m.cell_data[ROTOR] = np.full(m.n_cells, 1 if rotor else 0, dtype=np.int8)
         meshes.append(m)
     if not meshes:
         raise ValueError(tr("The case has no body surface — nothing to show."))
+    _align_for_merge(meshes)
     body = meshes[0] if len(meshes) == 1 else meshes[0].merge(
         meshes[1:], merge_points=False)
     return body, sum_loads(frame), sum_loads(spin)
@@ -3045,6 +3138,9 @@ def loads_note(loads: SurfaceLoads, fs: Freestream, a_ref: float = 0.0,
         text += f",  Cd = {loads.cd(fs.dynamic_pressure, a_ref):.5f}"
     if not loads.has_friction:
         text += tr("  (friction is not written in the case — pressure only)")
+    elif loads.missing:
+        text += tr("  (no friction on {parts}: pressure only there)",
+                   parts=", ".join(loads.missing))
     if rotors is not None:
         text += (tr(";   propellers along the flow: {drag:+.4g} N (minus "
                     "= thrust)", drag=rotors.drag))
@@ -3059,6 +3155,23 @@ def separation_note(loads: SurfaceLoads) -> str:
     share = loads.separated / loads.area if loads.area > 0 else 0.0
     return (tr("near-wall flow goes backward on {v:.1f}% of the surface "
                "({v2:.3g} cm²)", v=share * 100, v2=loads.separated * 1e4))
+
+
+def friction_notes(loads: SurfaceLoads | None) -> list:
+    """Where the friction comes from, when not all of it comes from the
+    wallShearStress of the case (fs_walltau, 2026-12-08)."""
+    if loads is None:
+        return []
+    out = []
+    if loads.estimated:
+        out.append(tr("wall shear stress of {parts}: computed from the "
+                      "velocity next to the wall (the case has no "
+                      "wallShearStress there)",
+                      parts=", ".join(loads.estimated)))
+    if loads.missing and loads.has_friction:
+        out.append(tr("no wall shear stress on {parts}: no lines and no "
+                      "separation there", parts=", ".join(loads.missing)))
+    return out
 
 
 # --- кадри тіла --------------------------------------------------------------
@@ -3172,8 +3285,9 @@ def stall_report(view: CaseView, *, name: str = "", path: str | None = None,
     """Відрив: тіло пофарбоване напрямком пристінкової течії, лінії на ньому,
     і червоні бульбашки зворотної течії — згори й у 3D."""
     fs = view.fs
-    body, loads, _spin = part_loads(view.bodies, fs, rotors)
-    notes = []
+    body, loads, _spin = part_loads(view.bodies, fs, rotors,
+                                    near_wall=view.near_wall)
+    notes = friction_notes(loads)
     blobs = []
     if reverse and view.volume is not None:
         rb = reverse_flow(view.volume, fs)
@@ -3210,12 +3324,13 @@ def drag_report(view: CaseView, *, name: str = "", a_ref: float = 0.0,
     """Хто скільки дає опору: тіло згори й знизу, пофарбоване внеском граней,
     і слід втрат повного тиску за ним."""
     fs = view.fs
-    body, loads, spin = part_loads(view.bodies, fs, rotors)
+    body, loads, spin = part_loads(view.bodies, fs, rotors,
+                                   near_wall=view.near_wall)
     if loads is None:
         raise ValueError(tr("The body has no face pressure — drag cannot be summed."))
     lim = drag_limits(body)
     blobs = []
-    notes = [loads_note(loads, fs, a_ref, spin)]
+    notes = [loads_note(loads, fs, a_ref, spin)] + friction_notes(loads)
     if loss and view.volume is not None:
         wake = loss_blobs(view.volume, fs, bodies=view.bodies)
         if wake.surface.n_points:

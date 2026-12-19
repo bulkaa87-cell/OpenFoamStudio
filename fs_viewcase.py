@@ -25,6 +25,7 @@ import fs_case as fc
 import fs_library as lib
 import fs_post as post
 import fs_views as fv
+import fs_walltau as walltau
 from fs_i18n import tr
 
 # Границі, які тілом не є: їх у кадр не кладемо, навіть якщо про тіла нічого
@@ -202,10 +203,9 @@ def case_cfg(case_dir: str | Path, flow=None):
 
 
 def kinematic_viscosity(case_dir: str | Path) -> float | None:
-    text = _strip_comments(_read(Path(case_dir) / "constant"
-                                 / "transportProperties"))
-    m = re.search(r"\bnu\s+(?:\[[^\]]*\]\s+)?" + RE_NUM, text)
-    return float(m.group(1)) if m else None
+    # One reader of nu for the program: transportProperties, then
+    # physicalProperties (OpenFOAM 10 and later).
+    return walltau.viscosity(case_dir)
 
 
 def mrf_rotors(case_dir: str | Path, bodies: dict) -> list:
@@ -318,8 +318,11 @@ def load_case(case_dir: str | Path, *, time: float | None = None,
         rotors = [fv.Rotor.from_zone(z) for z in cfg.rotating]
     else:
         rotors = mrf_rotors(case_dir, bodies)
-    return LoadedCase(fv.CaseView(volume, bodies, fs, label or name), rotors,
-                      name, t, source, notes)
+    # A part without wallShearStress gets it from the velocity next to the
+    # wall (fs_walltau: cases that wrote it only for the wing, 2026-12-08).
+    view = fv.CaseView(volume, bodies, fs, label or name,
+                       near_wall=walltau.Source(res, t))
+    return LoadedCase(view, rotors, name, t, source, notes)
 
 
 def load_history(case_dir: str | Path, label: str = "") -> fv.HistoryCase:

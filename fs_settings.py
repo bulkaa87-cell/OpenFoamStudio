@@ -50,6 +50,10 @@ MIGRATED = "_migrated"          # marker: the one-time migration is done
 
 LANGUAGES = ("uk", "en")
 VIEW3D_LEVELS = ("auto", "gpu", "soft", "vtk", "cpu")
+# The keys of View > Visual Style (foamview.look.STYLE_KEYS; tests/
+# test_settings.py compares them).
+VISUAL_STYLES = ("shaded", "shaded_hidden", "shaded_visible", "wireframe",
+                 "wireframe_hidden", "wireframe_visible")
 
 def _system_language() -> str:
     try:
@@ -69,6 +73,9 @@ DEFAULTS: dict = {
     "projects_dir": "",         # "" = <program folder>/projects
     # Машини
     "ssh_host": "",
+    # The folder for the runs on the server and in WSL (fs_paths.RUNS_KEY,
+    # parse_runs_dir): "~/cfd-runs", "/data/cfd". "" = ~/openfoam-studio.
+    "server_runs_dir": "",
     "check_machines_on_start": True,
     # T44: notifications about the runs (tray message + line in the window),
     # and the connection to the server runs again by itself.
@@ -89,12 +96,18 @@ DEFAULTS: dict = {
     "queue_on": False,
     # 3D
     "view3d_backend": "auto",
+    # The look of the model in «3D»: View > Visual Style, Ambient
+    # Occlusion, Cavity (foamview.viewport.LookMenu).
+    "visual_style": "shaded",
+    "ambient_occlusion": False,
+    "cavity": False,
     # Сітка
     "mesh_auto_fetch": False,
     "mesh_keep": 12,
 }
 
-CHOICES = {"ui_language": LANGUAGES, "view3d_backend": VIEW3D_LEVELS}
+CHOICES = {"ui_language": LANGUAGES, "view3d_backend": VIEW3D_LEVELS,
+           "visual_style": VISUAL_STYLES}
 LIMITS = {"mesh_keep": (1, 200)}
 
 # Settings key -> QSettings key (scope SETTINGS_ORG / SETTINGS_APP of
